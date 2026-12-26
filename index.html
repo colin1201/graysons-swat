@@ -13,11 +13,12 @@
 <body>
 <canvas id="c" width="960" height="540"></canvas>
 <script>
-// Rules of Grayson's SWAT game, kept free of drawing so they can be tested (see tests/logic.test.js).
-// build.js pastes this file into index.html, so the game is still one file you open by double-click.
+// Rules of Grayson's SWAT game, kept free of drawing so they can be tested (see tests/).
 const Logic = (() => {
+  const api = {};
+  // ---------- shared rules: hearts, weapons, jumping, levels, friends, checkpoints ----------
   const STEP = 1 / 60;            // the game always moves in steps of 1/60 second, on any screen
-  const SHIELD_HITS = 3, HEARTS = 3, SAFE_TIME = 1.2;
+  const HEARTS = 3, SAFE_TIME = 1.2;   // no shield since Sun 20 Dec 2026 (Colin: too easy)
   const JUMP_V = 820, GRAVITY = 2400, JUMP_BUFFER = 0.14, COYOTE = 0.1;
 
   const WEAPONS = {
@@ -29,18 +30,16 @@ const Logic = (() => {
   };
   const WEAPON_ORDER = ['blaster', 'sniper', 'rocket', 'spread', 'goo'];
 
-  // ---- Grayson's protection: shield first, then hearts ----
-  const newPlayer = () => ({ hearts: HEARTS, shield: SHIELD_HITS, invuln: 0, alive: true });
+  // ---- Grayson's protection: 3 hearts, nothing else ----
+  const newPlayer = () => ({ hearts: HEARTS, invuln: 0, alive: true });
   function takeHit(p) {
     if (!p.alive || p.invuln > 0) return { ignored: true };
     p.invuln = SAFE_TIME;
-    if (p.shield > 0) { p.shield--; return { absorbed: true, shieldBroke: p.shield === 0 }; }
     p.hearts--;
     if (p.hearts <= 0) { p.hearts = 0; p.alive = false; }
     return { hurt: true, out: !p.alive };
   }
   const tickPlayer = (p, dt) => { if (p.invuln > 0) p.invuln = Math.max(0, p.invuln - dt); };
-  const refillShield = p => { p.shield = SHIELD_HITS; };
 
   // ---- the game quietly gets gentler if he keeps getting hurt ----
   const makeAdapt = () => ({ ease: 0, lastHurt: -1e9 });
@@ -96,27 +95,157 @@ const Logic = (() => {
 
   // ---- levels, soldier allies and the boss ----
   const LEVELS = [{ id: 'hdb', len: 8000, boss: false }, { id: 'zoo', len: 8500, boss: false }, { id: 'mbs', len: 6500, boss: true }];
-  const MAX_ALLIES = 3, BOSS_HP = 30;   // tuned Sun 20 Dec 2026: at 40 a hop-and-shoot bot lost 14 of 15 boss fights by a few hits
-  function addAlly(list) { if (list.length >= MAX_ALLIES) return false; list.push({ x: 0, y: 0, cd: 0.6 + 0.3 * list.length, flash: 0, t: 0 }); return true; }
-  // the boss fires a burst of 3 shots, then pauses; returns how many shots fall in the time between prev and now
-  function bossShotsDue(prev, now, ease) {
-    const cycle = 6 * (1 + ease), offs = [0, 0.45, 0.9]; let n = 0;
-    for (let k = Math.floor(prev / cycle); k <= Math.floor(now / cycle); k++) for (const o of offs) { const ts = k * cycle + o; if (ts > prev && ts <= now) n++; }
-    return n;
-  }
-  function startLevelPlayer(p) { p.hearts = HEARTS; p.shield = SHIELD_HITS; p.alive = true; p.invuln = 0; }
+  const MAX_ALLIES = 3;
+  function addAlly(list, friend) { if (list.length >= MAX_ALLIES) return false; list.push({ x: 0, y: 0, cd: 0.6 + 0.3 * list.length, flash: 0, t: 0, friend: friend || null }); return true; }
+  function startLevelPlayer(p) { p.hearts = HEARTS; p.alive = true; p.invuln = 0; }
 
-  return { LEVELS, MAX_ALLIES, BOSS_HP, addAlly, bossShotsDue, startLevelPlayer, STEP, SHIELD_HITS, HEARTS, WEAPONS, WEAPON_ORDER, newPlayer, takeHit, tickPlayer, refillShield, makeAdapt, adaptOnHurt, adaptTick, spawnGap, alienSpeed, fixedSteps, makeInput, stepBody, fire, steerBullet };
+
+  // ---- two heroes, four named friends, stars and hats, weapon feel (added Sun 20 Dec 2026) ----
+  const CHARACTERS = ['grayson', 'scarlett'];
+  const CHAR_NAMES = { grayson: 'Grayson', scarlett: 'Scarlett' };
+  // each friend carries their own weapon (Colin, Mon 21 Dec 2026: "different weapons so there is some differentiation")
+  const FRIENDS = [
+    { id: 'yijie', name: 'Yi Jie', color: '#ff5a5a', weapon: 'sniper' }, { id: 'yoyo', name: 'Yo Yo', color: '#ffd93b', weapon: 'spread' },
+    { id: 'nathan', name: 'Nathan', color: '#ff9a2a', weapon: 'rocket' }, { id: 'jingli', name: 'Jingli', color: '#b07aff', weapon: 'goo' },
+  ];
+  const friendFor = (levelIdx, slot) => FRIENDS[(levelIdx * 3 + slot) % FRIENDS.length];
+  // kills in a quick streak make the pop sound rise a little each time
+  const comboStep = (c, now) => (now - c.last <= 1.2 ? { n: c.n + 1, last: now } : { n: 1, last: now });
+  const comboPitch = n => 1 + 0.07 * Math.min(Math.max(n, 1) - 1, 8);
+  // how each weapon feels: screen shake, how far Grayson is pushed back, and a tiny freeze when a shot lands
+  const FEEL = {
+    blaster: { shake: 1.5, recoil: 3,  hitstop: 0 },
+    sniper:  { shake: 6,   recoil: 16, hitstop: 0.05 },
+    rocket:  { shake: 4,   recoil: 10, hitstop: 0.06 },
+    spread:  { shake: 2.5, recoil: 6,  hitstop: 0 },
+    goo:     { shake: 0.5, recoil: 2,  hitstop: 0 },
+  };
+
+
+  // ---- friends' weapons: slower than Grayson's so he stays the star; their rockets make a smaller bang (added Mon 21 Dec 2026) ----
+  const ALLY_COOLDOWN = { blaster: 1.1, sniper: 2.0, spread: 1.5, rocket: 2.6, goo: 1.3 };
+  const allyCooldown = (weapon, slot) => (ALLY_COOLDOWN[weapon] || 1.1) + 0.25 * slot;
+  function allyFire(weapon, x, y) {
+    const shots = fire(weapon || 'blaster', x, y);
+    for (const b of shots) { b.ally = true; b.r = Math.max(7, Math.round(b.r * 0.8)); if (b.splash) b.splash = 80; }
+    return shots;
+  }
+
+  // ---- checkpoints: losing all hearts goes back to the last flag passed, not the very start (added Mon 21 Dec 2026) ----
+  const checkpoints = lv => (lv.boss ? [0.45, 0.88] : [0.5]).map(f => Math.round(lv.len * f));
+  function lastCheckpoint(lv, x) { let best = null; for (const c of checkpoints(lv)) if (x >= c) best = c; return best; }
+
+  Object.assign(api, { STEP, HEARTS, WEAPONS, WEAPON_ORDER, newPlayer, takeHit, tickPlayer, makeAdapt, adaptOnHurt, adaptTick, spawnGap, alienSpeed, fixedSteps, makeInput, stepBody, fire, steerBullet, LEVELS, MAX_ALLIES, addAlly, startLevelPlayer, CHARACTERS, CHAR_NAMES, FRIENDS, friendFor, comboStep, comboPitch, FEEL, ALLY_COOLDOWN, allyCooldown, allyFire, checkpoints, lastCheckpoint });
+
+  // ---------- BOSS rules ----------
+  const BOSS_HP = 20;   // Mon 21 Dec 2026: he can only be hurt while dizzy, one piece of health per dizzy spell (see BOSS_PIECES)
+  // ---- rolling goo balls (Tue 22 Dec 2026, Colin: "Goo: A"): while he floats he drops goo balls that ROLL along the ground at Grayson ----
+  // They replace the old aimed goo (could not be jumped, cost 2 hearts in 3 s). Same forgiving rule as the waves: only feet and legs count.
+  // r: radius (top of ball = 2r above the ground, about the wave's height); speed is never slowed (a slower ball stays under him longer than a jump lasts).
+  const ROLL = { r: 15, speed: 250, first: 1.0, gap: 2.4, quiet: 1.0 };
+  // the times (seconds after he starts floating) he drops a ball, for a float that lasts len seconds; fewer when the game is easing up
+  function rollTimes(len, ease = 0) {
+    const out = [], gap = ROLL.gap * (1 + ease * 0.5);
+    for (let t = ROLL.first; t <= len - ROLL.quiet + 1e-9; t += gap) out.push(t);
+    return out;
+  }
+  // ---- boss stomp (added Mon 21 Dec 2026, Colin: the boss "would not attack"): he leaps at Grayson; landing sends a low goo wave along the ground ----
+  // He is too tall to jump over (about 250 px; Grayson jumps about 140), so the wave is what Grayson jumps.
+  const STOMP = { first: 4, warn: 1.1, leap: 0.9, land: 0.6, back: 1.1, height: 170, waveSpeed: 250, waveR: 20, ahead: 360 };
+  const WAVE_FEET_WIDTH = 44;   // waves only hurt his feet and legs (44 px wide), so the jump is forgiving
+  const BOSS_FIGHT_MAX_X = 360;   // in the boss fight Grayson can't walk past here (from the left of the screen), so the boss is never on top of him
+  const bossStompGap = ease => 5 * (1 + ease);                        // seconds of floating between stomps; longer when he keeps getting hurt
+  // ---- the boss can only be hurt while dizzy (Colin, Mon 21 Dec 2026). His health is in pieces; one dizzy spell can take off at most one piece ----
+  const BOSS_PIECES = 4, DIZZY_TIME = 3.5;
+  const pieceSize = max => max / BOSS_PIECES;
+  // the lowest his health can go in the dizzy spell that starts at hp
+  const pieceFloor = (hp, max) => { const p = pieceSize(max); return Math.max(0, p * (Math.ceil(hp / p - 1e-9) - 1)); };
+  function bossDamage(hp, dmg, floor) { const after = Math.max(floor, hp - dmg); return { hp: after, pieceDone: after <= floor }; }
+  const jumpHeight = () => JUMP_V * JUMP_V / (2 * GRAVITY);
+  const airTime = () => 2 * JUMP_V / GRAVITY;
+  // a leap from (x0,y0) to (x1,y1) that rises h above the straight line; f goes 0..1
+  function arc(x0, y0, x1, y1, h, f) { const k = Math.max(0, Math.min(1, f)); return [x0 + (x1 - x0) * k, y0 + (y1 - y0) * k - Math.sin(Math.PI * k) * h]; }
+
+  Object.assign(api, { BOSS_HP, ROLL, rollTimes, STOMP, WAVE_FEET_WIDTH, BOSS_FIGHT_MAX_X, bossStompGap, BOSS_PIECES, DIZZY_TIME, pieceSize, pieceFloor, bossDamage, jumpHeight, airTime, arc });
+
+  // ---------- MATH rules ----------
+  // ---- math mode: aliens carry numbers, he shoots the one that matches the dots (added Sun 20 Dec 2026) ----
+  const mathMax = levelIdx => [5, 8, 10][levelIdx] || 10;
+  const dotLayout = n => Array.from({ length: n }, (_, i) => [i % 5, Math.floor(i / 5)]);
+  function nextTarget(max, current, rnd) { let n; do { n = 1 + Math.floor(rnd() * max); } while (n === current && max > 1); return n; }
+  function pickNumber(max, target, aliveNums, rnd) {
+    if (!aliveNums.includes(target)) return target;
+    const free = []; for (let n = 1; n <= max; n++) if (!aliveNums.includes(n)) free.push(n);   // decoys use numbers not already on screen
+    return free.length ? free[Math.floor(rnd() * free.length)] : 1 + Math.floor(rnd() * max);
+  }
+  const judgeShot = (num, target) => (num === target ? 'right' : 'wrong');
+
+  // ---- boss sums (Tue 22 Dec 2026, numbers mode, level 3): a sum on the boss's belly; his minions carry answers ----
+  const BOSS_SUM_MAX = 5;        // sums up to 5 to start (Grayson is 5)
+  const BOSS_ANSWERS = 3;        // aliens carrying answers: exactly one right, the rest decoys
+  const BOSS_HINT_FLASH = 6;     // seconds without a right answer: the right alien flashes
+  const BOSS_HINT_COUNT = 10;    // ...and here the voice counts the dots together (again every 10 s after)
+  const BOSS_TURN = 3;           // the answer aliens take turns standing at the front (the one his shots reach)
+  const BOSS_ARRIVE = 1;         // new answer aliens can't be answered for this long (a held trigger mustn't answer before he has heard the sum)
+  const BOSS_FALL = 0.8;         // a right answer: he tumbles down to the ground in this long, then sits dizzy
+  // a new sum a + b (both at least 1, total at most max), never the same as the last one
+  function makeSum(max, rnd, prev) {
+    const all = []; for (let a = 1; a < max; a++) for (let b = 1; a + b <= max; b++) all.push([a, b]);
+    const pool = prev && all.length > 1 ? all.filter(([a, b]) => !(a === prev.a && b === prev.b)) : all;
+    const [a, b] = pool[Math.floor(rnd() * pool.length)]; return { a, b, ans: a + b };
+  }
+  // the numbers the answer aliens carry: the right answer exactly once, decoys all different, all 1..max, shuffled
+  function sumAnswers(ans, max, count, rnd) {
+    const free = []; for (let n = 1; n <= max; n++) if (n !== ans) free.push(n);
+    const out = [ans];
+    while (out.length < count && free.length) out.push(free.splice(Math.floor(rnd() * free.length), 1)[0]);
+    for (let i = out.length - 1; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); [out[i], out[j]] = [out[j], out[i]]; }
+    return out;
+  }
+  // how much help he gets after `wait` seconds without a right answer
+  const sumHint = wait => (wait >= BOSS_HINT_COUNT ? 'count' : wait >= BOSS_HINT_FLASH ? 'flash' : 'none');
+  // what the voice says (the screen shows only numbers and dots)
+  const WORDS = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten'];
+  const numberWord = n => WORDS[n] || String(n);
+  const cap = s => s[0].toUpperCase() + s.slice(1);
+  const sumSay = (a, b) => cap(numberWord(a)) + ' plus ' + numberWord(b) + '!';
+  const wrongSay = n => "That's " + n + '. Count the dots!';
+  function countSay(a, b) {   // "One, two... three! Two plus one is three!"
+    const first = [], second = []; for (let i = 1; i <= a; i++) first.push(numberWord(i)); for (let i = a + 1; i <= a + b; i++) second.push(numberWord(i));
+    return cap(first.join(', ')) + '... ' + second.join(', ') + '! ' + cap(numberWord(a)) + ' plus ' + numberWord(b) + ' is ' + numberWord(a + b) + '!';
+  }
+
+  Object.assign(api, { mathMax, dotLayout, nextTarget, pickNumber, judgeShot,
+    BOSS_SUM_MAX, BOSS_ANSWERS, BOSS_HINT_FLASH, BOSS_HINT_COUNT, BOSS_TURN, BOSS_ARRIVE, BOSS_FALL, makeSum, sumAnswers, sumHint, numberWord, sumSay, wrongSay, countSay });
+
+  // ---------- REWARDS rules: stars, hats, the save ----------
+  const KILL_STARS = 1, RESCUE_STARS = 3, LEVEL_STARS = 5, BOSS_STARS = 10;
+  const HATS = [{ id: 'none', cost: 0 }, { id: 'cap', cost: 10 }, { id: 'party', cost: 25 }, { id: 'cowboy', cost: 45 }, { id: 'crown', cost: 70 }, { id: 'unicorn', cost: 100 }];
+  const GRAD_HAT = 'grad';   // the graduation cap: only earned by beating the boss in numbers mode, never bought with stars
+const unlockedHats = (stars, grad) => HATS.filter(h => stars >= h.cost).map(h => h.id).concat(grad ? [GRAD_HAT] : []);
+  const newlyUnlocked = (before, after) => HATS.filter(h => before < h.cost && after >= h.cost).map(h => h.id);
+  function cycleHat(stars, current, dir, grad) { const own = unlockedHats(stars, grad); const i = Math.max(0, own.indexOf(current)); return own[(i + dir + own.length) % own.length]; }
+  function cleanSave(raw) {
+    const s = raw && typeof raw === 'object' ? raw : {};
+    const stars = Number.isFinite(s.stars) && s.stars > 0 ? Math.floor(s.stars) : 0;
+    const char = CHARACTERS.includes(s.char) ? s.char : 'grayson';
+    const grad = s.grad === true;   // old saves have no grad: that means not earned
+    const hat = unlockedHats(stars, grad).includes(s.hat) ? s.hat : 'none';
+    const cleared = Number.isFinite(s.cleared) ? Math.max(0, Math.min(LEVELS.length, Math.floor(s.cleared))) : 0;   // levels beaten, kept after the page closes
+    return { stars, hat, char, cleared, grad };
+  }
+  Object.assign(api, { KILL_STARS, RESCUE_STARS, LEVEL_STARS, BOSS_STARS, HATS, GRAD_HAT, unlockedHats, newlyUnlocked, cycleHat, cleanSave });
+  return api;
 })();
 if (typeof module !== 'undefined') module.exports = Logic;
-
 </script>
 <script>
-// Grayson's SWAT: drawing, screens and the game loop. Rules live in logic.js (tested).
+// Grayson's SWAT: drawing, screens and the game loop. Rules live in Logic (tested).
 (() => {
 'use strict';
 const L = Logic;
-const W = 960, H = 540, G = 430, FEET = 498, TAU = Math.PI * 2;
+// ---------- canvas, screen size and the flat-shaded drawing tools ----------
+const W = 960, H = 540, G = 430, FEET = 498, TAU = Math.PI * 2, DEPTH = 16;
 let LEVEL_LEN = 8000;
 const cv = document.getElementById('c');
 const ctx = cv.getContext('2d');
@@ -155,6 +284,7 @@ function tools(c) {
 }
 const D = tools(ctx);
 
+// ---------- the three Singapore backdrops ----------
 // ---------- backdrops: built once into pictures ----------
 function layer(w, h, fn) { const c = document.createElement('canvas'); c.width = w; c.height = h; const x = c.getContext('2d'); fn(x, tools(x)); return c; }
 const bands = (c, cols, h = G + 14) => cols.forEach((col, i) => { c.fillStyle = col; c.fillRect(0, i * h / cols.length, W, h / cols.length + 1); });
@@ -338,6 +468,7 @@ function drawBackdrop(camX, t, th = TH) {
   const ro = -(camX % 480); for (let i = 0; i < 3; i++) ctx.drawImage(th.road, ro + i * 480, G);
 }
 
+// ---------- weapons, heroes, friends, bubbles, aliens (drawing) ----------
 // ---------- weapons (drawn facing right, origin at the hand) ----------
 const MUZZLE = { blaster: [70, -8], sniper: [94, -7], rocket: [92, -9], spread: [62, -9], goo: [66, -7] };
 const CARD_FIT = { blaster: [1.9, 33], sniper: [1.05, 31], rocket: [1.3, 40], spread: [2.2, 29], goo: [2.0, 31] };
@@ -352,71 +483,80 @@ function drawWeapon(id) {
 }
 function muzzlePos(id, px, py) { const m = MUZZLE[id]; return [px + (46 + m[0] * 0.85) * 1.25, py + (-118 + m[1] * 0.85) * 1.25]; }
 
-// ---------- Grayson: SWAT officer, helmet and visor on, shield held in front ----------
-function drawShield(hits, flash) {
-  const a = hits > 0 ? 0.4 : 0.14;
-  D.poly([[38, -104], [86, -104], [96, -116], [96, -12], [86, 0], [38, 0]], `rgba(150,215,255,${a})`);
-  D.poly([[86, -104], [96, -116], [96, -12], [86, 0]], `rgba(90,160,220,${hits > 0 ? 0.45 : 0.15})`);
-  if (hits > 0) { D.poly([[44, -96], [56, -96], [48, -22], [40, -22]], 'rgba(255,255,255,.55)'); D.poly([[62, -96], [68, -96], [60, -44], [56, -44]], 'rgba(255,255,255,.45)'); }
-  ctx.strokeStyle = '#1a2a46'; ctx.lineWidth = 4; ctx.strokeRect(38, -104, 48, 104);
-  ctx.strokeStyle = 'rgba(255,255,255,.95)'; ctx.lineWidth = 2.5;
-  const crack = pts => { ctx.beginPath(); pts.forEach(([x, y], i) => i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)); ctx.stroke(); };
-  if (hits <= 2) crack([[70, -100], [62, -78], [72, -64], [60, -46]]);
-  if (hits <= 1) { crack([[44, -60], [58, -52], [52, -34], [66, -22]]); crack([[80, -80], [70, -66]]); }
-  if (hits <= 0) { crack([[42, -90], [64, -50], [48, -10]]); crack([[84, -96], [60, -60], [84, -20]]); D.poly([[38, -104], [60, -104], [38, -70]], 'rgba(20,30,50,.5)'); }
-  if (hits > 0) D.star(62, -56, 9, '#ffd93b');
-  if (flash > 0) D.poly([[38, -104], [86, -104], [96, -116], [96, -12], [86, 0], [38, 0]], `rgba(255,255,255,${Math.min(0.85, flash * 5)})`);
+// ---------- hats (sit on top of the helmet), muzzle flashes, and the two heroes' colours ----------
+function muzzleFlash(id, mx, my) {
+  const t = D;
+  if (id === 'blaster') { t.star(mx + 8, my, 15, '#fff0a0'); t.star(mx + 8, my, 9, '#ffb030'); }
+  else if (id === 'sniper') { t.poly([[mx, my - 6], [mx + 70, my], [mx, my + 6]], 'rgba(200,250,255,.85)'); t.star(mx + 6, my, 20, '#ffffff'); t.star(mx + 6, my, 11, '#7fd4ff'); }
+  else if (id === 'rocket') { t.star(mx + 8, my, 26, '#ffb030'); t.star(mx + 8, my, 16, '#fff0a0'); t.blob(mx - 40, my + 6, 20, 14, 'rgba(230,230,235,.8)', 7); }
+  else if (id === 'spread') { for (const a of [-0.35, 0, 0.35]) t.star(mx + 8 + Math.cos(a) * 14, my + Math.sin(a) * 14, 11, '#ff7ad9'); t.star(mx + 8, my, 8, '#ffe0f6'); }
+  else { t.blob(mx + 10, my, 18, 14, '#7dff5a', 7); t.circle(mx + 24, my - 10, 5, '#b4ffa0'); t.circle(mx + 22, my + 12, 4, '#b4ffa0'); }
 }
+const PALS = {
+  grayson: { p1: '#1d2f6b', p2: '#233a82', suit: '#3a62d6', vest: '#3b4666', neck: '#2c4aa8', helm: '#2f6bf0', hi: '#6fa0ff' },
+  scarlett: { p1: '#5a2a7a', p2: '#6a3490', suit: '#d6408f', vest: '#5a3a66', neck: '#a8307a', helm: '#ff4fa3', hi: '#ff9ad0' },
+};
+
+// ---------- Grayson or Scarlett: SWAT officer, helmet and visor on ----------
 function drawGrayson(x, y, o) {
-  const c = ctx, t = D, s = o.s || 1.25;
-  c.save(); c.globalAlpha = o.alpha; c.translate(x, y); c.scale(s, s);
+  const c = ctx, t = D, s = o.s || 1.25, P = PALS[o.char] || PALS.grayson;
+  c.save(); c.globalAlpha = o.alpha; c.translate(x - (o.recoil || 0) * s, y); c.scale(s, s);
   const sw = o.moving ? Math.sin(o.t * 13) : 0, bob = o.moving ? -Math.abs(Math.sin(o.t * 13)) * 2.5 : Math.sin(o.t * 3) * -0.8;
   const leg = (px, ang, col) => { c.save(); c.translate(px, -62 + bob); c.rotate(ang); t.box(-6, 0, 12, 52, 11, col); t.box(-7, 20, 13, 12, 12, '#3a4460'); t.box(-9, 50, 18, 10, 16, '#101010'); t.box(-9, 58, 20, 3, 17, '#2a2a2a'); c.restore(); };
-  leg(-8, o.air ? -0.55 : sw * 0.75, '#1d2f6b'); leg(10, o.air ? 0.45 : -sw * 0.75, '#233a82');
+  leg(-8, o.air ? -0.55 : sw * 0.75, P.p1); leg(10, o.air ? 0.45 : -sw * 0.75, P.p2);
   c.translate(0, bob);
-  c.save(); c.translate(-14, -112); c.rotate(o.air ? -0.7 : -sw * 0.5); t.box(-5, 0, 10, 36, 10, '#3a62d6'); t.box(-4, 20, 8, 12, 9, '#3a4460'); t.box(-6, 34, 12, 11, 10, '#15151b'); c.restore();
-  t.box(-20, -118, 40, 56, 20, '#3a62d6');
-  t.box(-18, -114, 38, 44, 22, '#3b4666');
+  c.save(); c.translate(-14, -112); c.rotate(o.air ? -0.7 : -sw * 0.5); t.box(-5, 0, 10, 36, 10, P.suit); t.box(-4, 20, 8, 12, 9, '#3a4460'); t.box(-6, 34, 12, 11, 10, '#15151b'); c.restore();
+  t.box(-20, -118, 40, 56, 20, P.suit);
+  t.box(-18, -114, 38, 44, 22, P.vest);
   t.box(-14, -98, 10, 13, 8, '#3a4460'); t.box(0, -98, 10, 13, 8, '#3a4460'); t.box(-14, -80, 10, 11, 8, '#3a4460');
   t.box(-20, -66, 40, 6, 22, '#111'); t.box(-4, -68, 8, 10, 8, '#8a8a92');
   t.box(-22, -120, 12, 8, 14, '#15151b'); t.box(12, -120, 12, 8, 14, '#15151b');
-  t.box(-4, -134, 14, 18, 10, '#2c4aa8');
-  t.blob(2, -146, 20, 21, '#2f6bf0', 10);
-  t.poly([[-14, -166], [2, -170], [18, -166], [2, -160]], '#6fa0ff');
+  t.box(-4, -134, 14, 18, 10, P.neck);
+  t.blob(2, -146, 20, 21, P.helm, 10);
+  t.poly([[-14, -166], [2, -170], [18, -166], [2, -160]], P.hi);
   t.poly([[6, -153], [23, -150], [24, -136], [10, -133]], '#10182a'); t.poly([[8, -151], [14, -150], [11, -141]], 'rgba(150,200,255,.7)');
   t.box(-18, -146, 5, 14, 6, '#15151b'); t.box(14, -134, 12, 6, 8, '#15151b');
+  if (o.char === 'scarlett') {   // ponytail swinging out of the back of the helmet, and a bow
+    const sway = Math.sin(o.t * (o.moving ? 13 : 3)) * (o.moving ? 9 : 3);
+    t.poly([[-16, -158], [-32 + sway * 0.3, -154], [-50 + sway, -134], [-46 + sway, -120], [-32 + sway * 0.6, -138], [-14, -142]], '#7a3a1a');
+    t.poly([[-16, -158], [-26 + sway * 0.2, -156], [-44 + sway * 0.9, -138], [-34 + sway * 0.6, -142]], '#a85a2a');
+    t.circle(-17, -152, 6, '#ffd93b'); t.circle(-23, -148, 4, '#ffd93b');
+  }
+  drawHat(o.hat, 2, -164);
   c.save(); c.translate(0, o.kick * -4 || 0);
-  t.box(14, -114, 26, 10, 10, '#3a62d6'); t.box(38, -117, 12, 15, 10, '#15151b');
-  drawShield(o.shield, o.flash);
+  t.box(14, -114, 26, 10, 10, P.suit); t.box(38, -117, 12, 15, 10, '#15151b');
   c.save(); c.translate(46, -118); c.scale(0.85, 0.85); drawWeapon(o.weapon); c.restore();
   c.restore();
-  if (o.muzzle > 0) { const m = MUZZLE[o.weapon], mx = 46 + m[0] * 0.85, my = -118 + m[1] * 0.85; t.star(mx + 8, my, 15, '#fff0a0'); t.star(mx + 8, my, 9, '#ffb030'); }
+  if (o.muzzle > 0) { const m = MUZZLE[o.weapon], mx = 46 + m[0] * 0.85, my = -118 + m[1] * 0.85; muzzleFlash(o.weapon, mx, my); }
   c.restore();
 }
 
 // ---------- allies: soldiers in black uniforms and sunglasses ----------
 function drawSoldierSide(x, y, o) {
-  const c = ctx, t = D, k = '#17171d';
+  const c = ctx, t = D, k = '#17171d', col = (o.friend && o.friend.color) || '#c01818';   // each friend has their own colour tie and cap stripe
   c.save(); c.translate(x, y); c.scale(1.15, 1.15);
   const sw = o.moving ? Math.sin(o.t * 13) : 0, bob = o.moving ? -Math.abs(Math.sin(o.t * 13)) * 2.2 : 0;
   const leg = (px, ang) => { c.save(); c.translate(px, -62 + bob); c.rotate(ang); t.box(-6, 0, 12, 52, 11, k); t.box(-9, 50, 18, 10, 16, '#000'); c.restore(); };
   leg(-8, o.air ? -0.5 : sw * 0.7); leg(10, o.air ? 0.4 : -sw * 0.7);
   c.translate(0, bob);
   c.save(); c.translate(-14, -112); c.rotate(-sw * 0.5); t.box(-5, 0, 10, 38, 10, k); c.restore();
-  t.box(-20, -118, 40, 56, 20, k); t.poly([[-4, -118], [10, -118], [3, -96]], '#f4f4f4'); t.poly([[1, -114], [5, -114], [6, -98], [3, -92], [0, -98]], '#c01818');
-  t.box(14, -114, 26, 10, 10, k); t.box(34, -122, 56, 10, 8, '#2a2a30'); t.box(34, -110, 8, 16, 6, '#111'); t.box(84, -121, 8, 8, 6, '#555'); t.circle(40, -108, 6, '#f0c09a');
+  t.box(-20, -118, 40, 56, 20, k); t.poly([[-4, -118], [10, -118], [3, -96]], '#f4f4f4'); t.poly([[1, -114], [5, -114], [6, -98], [3, -92], [0, -98]], col);
+  const wpn = (o.friend && o.friend.weapon) || 'blaster';
+  t.box(14, -114, 26, 10, 10, k); c.save(); c.translate(40, -118); c.scale(0.85, 0.85); drawWeapon(wpn); c.restore(); t.circle(40, -108, 6, '#f0c09a');
   t.blob(2, -138, 15, 16, '#f0c09a', 8);
   c.fillStyle = '#000'; c.fillRect(6, -143, 14, 6);
-  c.save(); c.beginPath(); c.rect(-30, -170, 70, 36); c.clip(); t.blob(2, -144, 18, 18, k, 8); c.restore(); t.poly([[-14, -140], [22, -140], [28, -134], [-14, -134]], '#0a0a0e');
-  if (o.flash > 0) { t.star(98, -117, 12, '#fff0a0'); t.star(98, -117, 7, '#ffb030'); }
+  c.save(); c.beginPath(); c.rect(-30, -170, 70, 36); c.clip(); t.blob(2, -144, 18, 18, k, 8); c.restore(); t.poly([[-14, -140], [22, -140], [28, -134], [-14, -134]], '#0a0a0e'); t.poly([[-14, -138], [25, -138], [28, -134], [-14, -134]], col);
+  if (o.flash > 0) { const m = MUZZLE[wpn]; c.save(); c.translate(40 + m[0] * 0.85, -118 + m[1] * 0.85); c.scale(0.7, 0.7); muzzleFlash(wpn, 0, 0); c.restore(); }
   c.restore();
 }
+// where a friend's shot leaves their gun, in the world (soldiers are drawn 1.15x)
+function allyMuzzle(a) { const m = MUZZLE[(a.friend && a.friend.weapon) || 'blaster']; return [a.x + (40 + m[0] * 0.85) * 1.15, a.y + (-118 + m[1] * 0.85) * 1.15]; }
 function drawBubble(b, t) {
   const c = ctx, cx = b.x, cy = b.y + Math.sin(t * 2 + b.x) * 8, s = 0.9 * (1 + Math.max(0, b.flash) * 0.6);
   c.save(); c.translate(cx, cy); c.scale(s, s);
   c.fillStyle = 'rgba(170,230,255,.30)'; c.beginPath(); c.arc(0, -10, 62, 0, TAU); c.fill();
   D.box(-12, 14, 10, 40, 8, '#17171d'); D.box(3, 14, 10, 40, 8, '#17171d'); D.box(-14, 52, 12, 6, 12, '#000'); D.box(2, 52, 12, 6, 12, '#000');
-  D.box(-18, -34, 36, 50, 14, '#17171d'); D.poly([[-6, -34], [6, -34], [0, -10]], '#f4f4f4'); D.poly([[-2, -30], [2, -30], [3, -12], [0, -8], [-3, -12]], '#c01818');
+  D.box(-18, -34, 36, 50, 14, '#17171d'); D.poly([[-6, -34], [6, -34], [0, -10]], '#f4f4f4'); D.poly([[-2, -30], [2, -30], [3, -12], [0, -8], [-3, -12]], b.friend ? b.friend.color : '#c01818'); if (b.friend) { D.star(0, -90 + Math.sin(t * 4) * 3, 11, b.friend.color, Math.sin(t * 3) * 0.3); const [fs, ox] = CARD_FIT[b.friend.weapon]; c.save(); c.translate(-ox * fs * 0.45, -116 + Math.sin(t * 4) * 3); c.scale(fs * 0.45, fs * 0.45); drawWeapon(b.friend.weapon); c.restore(); }
   D.box(-28, -32, 10, 36, 8, '#17171d'); const wave = Math.sin(t * 8) * 6; D.box(18, -62 + wave, 10, 32, 8, '#17171d'); D.circle(24, -66 + wave, 6, '#f0c09a');
   D.blob(0, -50, 14, 16, '#f0c09a', 8); c.fillStyle = '#000'; c.fillRect(-1, -56, 18, 7);
   c.save(); c.beginPath(); c.rect(-30, -90, 60, 42); c.clip(); D.blob(0, -54, 16, 18, '#17171d', 8); c.restore();
@@ -427,7 +567,7 @@ function drawBubble(b, t) {
 // ---------- green aliens: cute, round, googly-eyed (and a giant silly boss) ----------
 function drawAlien(a, px) {
   const c = ctx, t = D;
-  c.save(); c.translate(a.x, a.y); c.scale(a.s, a.s); c.rotate(Math.sin(a.t * 4) * 0.05);
+  c.save(); c.translate(a.x + (a.wrong > 0 ? Math.sin(a.wrong * 50) * 6 : 0), a.y); c.scale(a.s, a.s); c.rotate(Math.sin(a.t * 4) * 0.05);
   const base = { walker: '#5fe04f', floater: '#7aff6a', big: '#46c43a', spitter: '#3fb86a', boss: '#4fd13f' }[a.kind], dark = shade(base, 0.55);
   if (a.kind === 'floater') { t.blob(0, 34, 40, 11, '#9aa3ad', 8); t.circle(-18, 36, 4, '#ffd93b'); t.circle(0, 40, 4, '#ff7a7a'); t.circle(18, 36, 4, '#7ad0ff'); }
   t.poly([[-14, -34], [-18, -62], [-12, -62], [-8, -34]], dark); t.poly([[8, -34], [12, -62], [18, -62], [14, -34]], shade(base, 0.45));
@@ -444,26 +584,28 @@ function drawAlien(a, px) {
     t.poly([[-26, -34], [26, -34], [0, -104]], '#ffd93b'); t.poly([[-13, -69], [13, -69], [8, -80], [-8, -80]], '#e8313f'); t.poly([[-20, -46], [20, -46], [16, -56], [-16, -56]], '#5ac8ff'); t.circle(0, -106, 9, '#ff7ad9');
     t.poly([[-20, 38], [0, 28], [20, 38], [0, 48]], '#e8313f');
   }
+  if (a.num) drawSign(a);
   if (a.flash > 0) t.blob(0, 0, 40, 42, '#ffffff', 10);
   if (a.slow > 0) { t.circle(-20, -20, 6, 'rgba(125,255,90,.7)'); t.circle(18, 10, 8, 'rgba(125,255,90,.7)'); t.circle(-6, 26, 5, 'rgba(125,255,90,.7)'); }
   c.restore();
 }
 function softShadow(x, y, r) { ctx.fillStyle = 'rgba(0,0,0,.28)'; ctx.beginPath(); ctx.ellipse(x, y, r, r * 0.22, 0, 0, TAU); ctx.fill(); }
 
+// ---------- sound and voice ----------
 // ---------- sound (made in the browser, nothing downloaded) ----------
-let ac = null, muted = false, noiseBuf = null;
+let ac = null, muted = false, noiseBuf = null, vmul = 1;   // vmul < 1 makes a friend's shot quieter than Grayson's
 function audio() { if (!ac) { try { ac = new (window.AudioContext || window.webkitAudioContext)(); const n = ac.sampleRate; noiseBuf = ac.createBuffer(1, n, n); const d = noiseBuf.getChannelData(0); for (let i = 0; i < n; i++) d[i] = Math.random() * 2 - 1; } catch (e) { ac = null; } } if (ac && ac.state === 'suspended') ac.resume(); return ac; }
 function tone(f, dur, type = 'square', vol = 0.05, to = 0, delay = 0) {
   if (muted || !audio()) return; const t0 = ac.currentTime + delay, o = ac.createOscillator(), g = ac.createGain();
   o.type = type; o.frequency.setValueAtTime(f, t0); if (to) o.frequency.exponentialRampToValueAtTime(to, t0 + dur);
-  g.gain.setValueAtTime(vol, t0); g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur); o.connect(g); g.connect(ac.destination); o.start(t0); o.stop(t0 + dur + 0.02);
+  g.gain.setValueAtTime(vol * vmul, t0); g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur); o.connect(g); g.connect(ac.destination); o.start(t0); o.stop(t0 + dur + 0.02);
 }
-function noise(dur, vol = 0.08, delay = 0) { if (muted || !audio()) return; const t0 = ac.currentTime + delay, s = ac.createBufferSource(), g = ac.createGain(); s.buffer = noiseBuf; g.gain.setValueAtTime(vol, t0); g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur); s.connect(g); g.connect(ac.destination); s.start(t0); s.stop(t0 + dur); }
+function noise(dur, vol = 0.08, delay = 0) { if (muted || !audio()) return; const t0 = ac.currentTime + delay, s = ac.createBufferSource(), g = ac.createGain(); s.buffer = noiseBuf; g.gain.setValueAtTime(vol * vmul, t0); g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur); s.connect(g); g.connect(ac.destination); s.start(t0); s.stop(t0 + dur); }
 const SFX = {
   blaster: () => tone(900, 0.12, 'square', 0.05, 300), sniper: () => { tone(1500, 0.3, 'sawtooth', 0.06, 90); noise(0.15, 0.05); },
-  rocket: () => { tone(220, 0.35, 'sawtooth', 0.06, 70); noise(0.3, 0.06); }, spread: () => { tone(700, 0.1, 'square', 0.04, 350); tone(800, 0.1, 'square', 0.04, 400, 0.04); },
-  goo: () => tone(300, 0.18, 'sine', 0.07, 700), jump: () => tone(220, 0.18, 'square', 0.04, 560), ally: () => tone(1100, 0.06, 'square', 0.025, 500),
-  poof: () => { tone(500, 0.1, 'square', 0.05, 900); tone(750, 0.12, 'triangle', 0.05, 1200, 0.07); }, boom: () => { noise(0.4, 0.14); tone(120, 0.4, 'sawtooth', 0.08, 40); },
+  rocket: () => { tone(220, 0.35, 'sawtooth', 0.06, 70); noise(0.3, 0.06); }, spread: () => { tone(700, 0.1, 'square', 0.04, 350); tone(800, 0.1, 'square', 0.04, 400, 0.04); tone(950, 0.1, 'square', 0.04, 500, 0.08); },
+  goo: () => { tone(300, 0.18, 'sine', 0.07, 700); tone(520, 0.14, 'sine', 0.05, 240, 0.09); }, jump: () => tone(220, 0.18, 'square', 0.04, 560), ally: () => tone(1100, 0.06, 'square', 0.025, 500),
+  poof: (p = 1) => { tone(500 * p, 0.1, 'square', 0.05, 900 * p); tone(750 * p, 0.12, 'triangle', 0.05, 1200 * p, 0.07); }, star: () => tone(1320, 0.05, 'triangle', 0.035, 1800), bonk: () => { tone(220, 0.12, 'square', 0.05, 140); tone(160, 0.14, 'square', 0.04, 110, 0.1); }, boom: () => { noise(0.4, 0.14); tone(120, 0.4, 'sawtooth', 0.08, 40); },
   clank: () => { tone(320, 0.15, 'square', 0.07, 200); noise(0.08, 0.08); }, crack: () => { noise(0.25, 0.12); tone(180, 0.25, 'sawtooth', 0.06, 60); },
   hurt: () => tone(300, 0.35, 'sawtooth', 0.07, 80), pick: () => tone(660, 0.08, 'square', 0.05, 990), go: () => { tone(523, 0.1, 'square', 0.05); tone(659, 0.1, 'square', 0.05, 0, 0.1); tone(784, 0.18, 'square', 0.05, 0, 0.2); },
   rescue: () => [659, 784, 988, 1319].forEach((f, i) => tone(f, 0.12, 'triangle', 0.06, 0, i * 0.07)), bossHit: () => tone(180, 0.08, 'square', 0.05, 120),
@@ -471,23 +613,362 @@ const SFX = {
 };
 let bgmTimer = null, bgmStep = 0;
 const BGM = [262, 330, 392, 330, 294, 370, 440, 370, 262, 330, 392, 523, 440, 392, 330, 294];
+function quiet(fn, m = 0.45) { vmul = m; try { fn(); } finally { vmul = 1; } }
 function bgmStart() { if (bgmTimer) return; bgmTimer = setInterval(() => { if (!muted && !paused && state === 'play') { tone(BGM[bgmStep % 16], 0.2, 'triangle', 0.035); if (bgmStep % 4 === 0) tone(BGM[bgmStep % 16] / 2, 0.3, 'sine', 0.04); } bgmStep++; }, 230); }
 function bgmStop() { clearInterval(bgmTimer); bgmTimer = null; }
 function say(text) { if (muted || !('speechSynthesis' in window)) return; try { speechSynthesis.cancel(); const u = new SpeechSynthesisUtterance(text); u.rate = 0.9; u.pitch = 1.25; u.lang = 'en-GB'; speechSynthesis.speak(u); } catch (e) { /* voice is a bonus */ } }
 
+// ---------- shared game state (every module reads these) ----------
 // ---------- game state ----------
 let state = 'title', paused = false, pauseWhy = '', sel = 0, lvSel = 0, cleared = 0, weaponId = 'blaster', levelIdx = 0, LV = L.LEVELS[0], clock = 0, runT = 0;
+let modeSel = 0, mathMode = false, mathTarget = 1, mathWait = 0, mathFlash = 0, mathRight = 0, mathWrong = 0, mathSayT = 0;
+let charSel = 0, charId = 'grayson', hatId = 'none', stars = 0, starPulse = 0, hitStop = 0, recoil = 0, screenFlash = 0, hatCheerT = 0, combo = { n: 0, last: -99 }, flyStars = [], rescuedFriends = [];
+const CN = () => L.CHAR_NAMES[charId];
 const input = L.makeInput(), adapt = L.makeAdapt();
+let checkpoint = null, cpFlagT = 0, hurtFlash = 0;   // checkpoint = { level, x, friends } once a flag is passed
+let waves = [], stompSaid = false, waveHits = 0;   // goo waves from the boss's stomp
 let camX = 0, pl, me, bullets = [], aliens = [], goos = [], parts = [], allies = [], bubbles = [], boss = null, shake = 0, nextSpawn = 0, loseTimer = 0, tutorial = 0, winT = 0, kills = 0, rescued = 0, bossDone = false;
 const camMax = () => LV.boss ? LEVEL_LEN - W + 120 : LEVEL_LEN + 300 - W;
 
-function startLevel(i) {
+// ---------- REWARDS module: stars, hats, the save on this laptop ----------
+function drawHat(id, cx, cy) {
+  const t = D;
+  if (id === 'cap') { t.blob(cx, cy + 4, 21, 14, '#e8313f', 8); t.poly([[cx + 6, cy + 6], [cx + 40, cy + 9], [cx + 36, cy + 15], [cx + 6, cy + 13]], '#b81f2b'); t.circle(cx, cy - 8, 3.5, '#fff'); }
+  else if (id === 'party') { t.poly([[cx - 16, cy + 6], [cx + 16, cy + 6], [cx, cy - 44]], '#ff7ad9'); t.poly([[cx - 11, cy - 6], [cx + 11, cy - 6], [cx + 7, cy - 17], [cx - 7, cy - 17]], '#ffd93b'); t.circle(cx, cy - 46, 7, '#7dff5a'); }
+  else if (id === 'cowboy') { t.poly([[cx - 40, cy + 6], [cx - 20, cy + 1], [cx + 24, cy + 1], [cx + 44, cy + 6], [cx + 22, cy + 11], [cx - 22, cy + 11]], '#8a5a2a'); t.box(cx - 15, cy - 20, 30, 22, 10, '#a06a32'); t.poly([[cx - 15, cy - 2], [cx + 15, cy - 2], [cx + 15, cy + 2], [cx - 15, cy + 2]], '#3a2a1a'); }
+  else if (id === 'crown') { t.poly([[cx - 20, cy + 6], [cx - 20, cy - 24], [cx - 10, cy - 10], [cx, cy - 28], [cx + 10, cy - 10], [cx + 20, cy - 24], [cx + 20, cy + 6]], '#ffd93b'); t.circle(cx - 20, cy - 26, 4, '#e8313f'); t.circle(cx, cy - 30, 4.5, '#5ac8ff'); t.circle(cx + 20, cy - 26, 4, '#e8313f'); t.poly([[cx - 20, cy + 1], [cx + 20, cy + 1], [cx + 20, cy + 6], [cx - 20, cy + 6]], '#e0a820'); }
+  else if (id === 'grad') { t.poly([[cx - 15, cy + 6], [cx - 15, cy - 8], [cx + 15, cy - 8], [cx + 15, cy + 6]], '#2b2f4a'); t.poly([[cx - 36, cy - 10], [cx, cy - 24], [cx + 36, cy - 10], [cx, cy + 2]], '#3d4468'); t.poly([[cx - 36, cy - 10], [cx, cy + 2], [cx, cy + 5], [cx - 36, cy - 7]], '#1c2036'); t.poly([[cx + 36, cy - 10], [cx, cy + 2], [cx, cy + 5], [cx + 36, cy - 7]], '#262b46'); t.circle(cx, cy - 12, 3.5, '#ffd93b'); t.poly([[cx + 2, cy - 12], [cx + 30, cy - 9], [cx + 30, cy + 8], [cx + 26, cy + 8], [cx + 26, cy - 7], [cx + 2, cy - 10]], '#ffd93b'); t.blob(cx + 28, cy + 12, 5, 6, '#e0a820', 4); }
+  else if (id === 'unicorn') { t.poly([[cx - 6, cy + 4], [cx + 8, cy + 4], [cx + 16, cy - 44]], '#fff0a0'); t.poly([[cx - 3, cy - 8], [cx + 10, cy - 8], [cx + 12, cy - 16], [cx - 1, cy - 16]], '#ff7ad9'); t.poly([[cx - 2, cy - 22], [cx + 12, cy - 22], [cx + 13, cy - 30], [cx + 1, cy - 30]], '#5ac8ff'); t.blob(cx - 14, cy + 2, 10, 9, '#ff7ad9', 6); t.blob(cx - 20, cy - 4, 8, 7, '#b07aff', 6); }
+}
+// stars: they pop out of a defeated alien, then fly to the star counter
+function gain(n, quiet) {
+  const before = stars; stars += n; starPulse = 0.3; SFX.star();
+  const nu = L.newlyUnlocked(before, stars);   // (the graduation cap is not a star hat: see levelWinStars)
+  if (nu.length) { hatId = nu[nu.length - 1]; hatCheerT = 3.5; SFX.rescue(); if (!quiet) say('You got a new hat!'); }
+  saveNow(); return nu;
+}
+function dropStars(x, y, n) { for (let i = 0; i < n; i++) flyStars.push({ x, y, vx: (Math.random() - 0.5) * 220, vy: -220 - Math.random() * 120, t: 0, rot: Math.random() * 3, n: 1 }); }
+function updateFly(dt) {
+  for (const f of flyStars) {
+    f.t += dt; f.rot += dt * 6;
+    if (f.t < 0.25) { f.x += f.vx * dt; f.y += f.vy * dt; f.vy += 700 * dt; }
+    else { const tx = camX + 46, ty = 140, d = Math.hypot(tx - f.x, ty - f.y), sp = 950 * dt; if (d <= sp + 10) { f.done = true; gain(f.n); } else { f.x += (tx - f.x) / d * sp; f.y += (ty - f.y) / d * sp; } }
+  }
+  flyStars = flyStars.filter(f => !f.done);
+}
+function settleStars() { const n = flyStars.reduce((s, f) => s + f.n, 0); flyStars = []; if (n) gain(n, true); }
+// stars and the chosen hero + hat are remembered on this laptop (a broken save is ignored, see cleanSave)
+let gradOwned = false;   // graduation cap earned (boss beaten in numbers mode)
+const SAVE_KEY = 'graysons-swat-save';
+function loadSave() { let raw = null; try { raw = JSON.parse(localStorage.getItem(SAVE_KEY)); } catch (e) { /* no save yet */ } const s = L.cleanSave(raw); stars = s.stars; hatId = s.hat; charId = s.char; cleared = s.cleared; gradOwned = s.grad; charSel = L.CHARACTERS.indexOf(charId); }
+function saveNow() { try { localStorage.setItem(SAVE_KEY, JSON.stringify({ stars, hat: hatId, char: charId, cleared, grad: gradOwned })); } catch (e) { /* saving is a bonus */ } }
+loadSave();
+// stars for finishing a level (called by winLevel); returns the hats this unlocked
+function levelWinStars() {
+  settleStars(); const nu = gain(L.LEVEL_STARS + (LV.boss ? L.BOSS_STARS : 0), true);
+  if (mathMode && LV.boss && !gradOwned) { gradOwned = true; hatId = L.GRAD_HAT; hatCheerT = 3.5; SFX.rescue(); nu.push(L.GRAD_HAT); saveNow(); }   // beat the boss with numbers: graduation cap, worn at once
+  return nu;
+}
+// numbers mode: a right answer is worth 3 stars in all (the pop already dropped 1, or 2 for a big alien)
+function rewardMathRight(a) { dropStars(a.x, a.y, 3 - (a.kind === 'big' ? 2 : 1)); }
+window.swatWinStars = () => levelWinStars();   // for the tests only: the win payout without playing the boss
+
+// ---------- MATH module: numbers mode ----------
+// math mode: the number an alien carries, as a numeral AND as dots in rows of five (drawn in the alien's own space)
+function drawSign(a) {
+  if (a.kind === 'boss') return drawBellySum(a);
+  const c = ctx, hint = a.mathBoss ? bossHintOn(a) : a.num === mathTarget && mathWait > 7;
+  c.save(); c.translate(0, -128);
+  D.poly([[-3, 34], [3, 34], [3, 60], [-3, 60]], '#6a4a2a');
+  c.beginPath(); c.roundRect(-32, -36, 64, 72, 8); c.fillStyle = '#fff'; c.fill();
+  c.lineWidth = hint ? 7 : 4; c.strokeStyle = hint ? (Math.sin(a.t * 10) > 0 ? '#ffd93b' : '#ff9a2a') : '#14172e'; c.stroke();
+  c.font = '900 40px "Arial Black", Impact, sans-serif'; c.textAlign = 'center'; c.textBaseline = 'middle'; c.fillStyle = '#14172e'; c.fillText(String(a.num), 0, -13);
+  for (const [cx, cy] of L.dotLayout(a.num)) D.circle((cx - 2) * 11, 12 + cy * 11, 4, '#2f6bf0');
+  c.restore();
+}
+// math mode: only the alien carrying the matching number can be shot; wrong numbers just wobble (never costs a heart)
+function mathShot(a, b) {
+  if (a.mathBoss) return mathBossShot(a, b);
+  if (L.judgeShot(a.num, mathTarget) === 'right') {
+    mathRight++; impactFx(b, a.x, a.y); killAlien(a); rewardMathRight(a);
+    mathWait = 0; mathFlash = 0.8; mathTarget = L.nextTarget(L.mathMax(levelIdx), a.num, Math.random);
+    allies.forEach(q => { q.cheerT = 0.9; }); SFX.rescue(); say('Yes! Now find ' + mathTarget + '!'); ensureTarget();
+  } else {
+    mathWrong++; a.wrong = 0.5; a.flash = 0.08; SFX.bonk();
+    if (mathSayT <= 0) { mathSayT = 5; say('That is ' + a.num + '. Find ' + mathTarget + '!'); }
+  }
+}
+// the number he is looking for is always on a live alien
+function ensureTarget() {
+  if (!mathMode || boss) return;
+  const live = aliens.filter(a => !a.dead && a.num);
+  if (!live.length || live.some(a => a.num === mathTarget)) return;
+  const ahead = live.filter(a => a.x > pl.x + 90).sort((p, q) => p.x - q.x);
+  (ahead[0] || live[0]).num = mathTarget;
+}
+// a new level: pick the first number to shoot
+function mathReset() { mathTarget = L.nextTarget(L.mathMax(levelIdx), 0, Math.random); mathWait = 0; mathFlash = 0; mathRight = 0; mathWrong = 0; mathSayT = 0; mathBoss = null; mathSaid = []; }
+// a newly spawned alien gets its number (numbers mode, not during the boss: the boss fight has its own answer aliens, below)
+function mathTagAlien(a) { if (mathMode && !boss) a.num = L.pickNumber(L.mathMax(levelIdx), mathTarget, aliens.filter(q => !q.dead).map(q => q.num), Math.random); }
+// every play step
+function mathTick(dt) {
+  if (!mathMode) return;
+  mathWait += dt;
+  if (boss) { if (mathBossOn()) mathBossTick(dt); return; }
+  ensureTarget();
+}
+// the boss has landed from a stomp in numbers mode: dizzy only if Grayson answered right while he was in the air
+function mathBossLanded() { if (mathBoss && mathBoss.pending) { mathBoss.pending = false; bossGoDizzy(); } else bossGo('back'); }
+// the dots panel at the top of the screen
+function drawMathHud() {
+  if (mathMode && !boss) {   // the dots he has to match
+    const px = W / 2 - 125, fl = mathFlash > 0; ctx.fillStyle = fl ? 'rgba(40,120,50,.88)' : 'rgba(10,10,20,.7)'; ctx.fillRect(px, 12, 250, 92); ctx.strokeStyle = fl ? '#7dff5a' : '#e8dcb0'; ctx.lineWidth = 3; ctx.strokeRect(px, 12, 250, 92);
+    for (const [cx, cy] of L.dotLayout(mathTarget)) { const dx = W / 2 + (cx - 2) * 40, dy = 40 + cy * 38; D.circle(dx, dy, 15, '#ffd93b'); D.circle(dx - 4, dy - 4, 4, '#fff6c8'); }
+  }
+  if (mathMode && boss) {   // the answer aliens are drawn again on top, so the boss's big body never hides their numbers
+    const live = bossAnswerAliens(); if (!live.length) return;
+    ctx.save(); ctx.translate(-camX, 0); for (const a of live.sort((p, q) => q.slot - p.slot)) drawAlien(a, pl.x); ctx.restore();
+    // then the sum on his belly again, on top of everything (Colin, Tue 22 Dec 2026: "the answers cover the math question on the boss")
+    // the answers' numbers float above their heads, so only their bodies go behind the sum
+    ctx.save(); ctx.translate(-camX, 0);
+    if (boss.mode === 'land') { const q = Math.max(0, 1 - boss.mt / 0.3) * 0.25; ctx.translate(boss.x, LAND_Y + 125); ctx.scale(1 + q, 1 - q); ctx.translate(-boss.x, -(LAND_Y + 125)); }   // same squash as his body on landing
+    ctx.translate(boss.x, boss.y); ctx.scale(boss.s, boss.s); ctx.rotate(Math.sin(boss.t * 4) * 0.05); drawBellySum(boss); ctx.restore();
+  }
+}
+
+// ---------- the boss fight in numbers mode (Tue 22 Dec 2026) ----------
+// A sum on his belly (dots + numerals, spoken). His minions float in a row carrying answers, exactly one right.
+// They take turns at the front (the one Grayson's shots reach). The right answer makes him tumble down dizzy:
+// in numbers mode that is the ONLY way he gets dizzy, and he can only be hurt while dizzy.
+let mathBoss = null, mathSaid = [];   // mathBoss: { a, b, ans, phase: 'ask' | 'down', turnT, nextCount, pending }
+const mathBossOn = () => mathMode && boss && boss.enter <= 0 && boss.dying <= 0;
+const bossAnswerAliens = () => aliens.filter(a => !a.dead && a.mathBoss);
+const slotX = slot => camX + L.BOSS_FIGHT_MAX_X + 135 + slot * 75;   // the front one stays clear of Grayson and of the boss's shield
+function mathSay(t) { mathSaid.push(t); say(t); }
+function bossHintOn(a) { return !!mathBoss && mathBoss.phase === 'ask' && a.num === mathBoss.ans && L.sumHint(mathWait) !== 'none'; }
+function newBossSum() {
+  const s = L.makeSum(L.BOSS_SUM_MAX, Math.random, mathBoss);
+  mathBoss = { a: s.a, b: s.b, ans: s.ans, phase: 'ask', turnT: 0, nextCount: L.BOSS_HINT_COUNT, pending: false };
+  mathTarget = s.ans; mathWait = 0; boss.num = s.ans; boss.sumSolved = false;
+  spawnBossAnswers(); mathSay(L.sumSay(s.a, s.b));
+}
+// his minions jump out of him carrying the answers
+function spawnBossAnswers() {
+  for (const q of bossAnswerAliens()) { q.dead = true; poof(q.x, q.y, 6); }
+  L.sumAnswers(mathBoss.ans, L.BOSS_SUM_MAX, L.BOSS_ANSWERS, Math.random).forEach((n, slot) => {
+    spawnAlien('floater', Math.max(boss.x - 60, slotX(slot)));
+    const a = aliens[aliens.length - 1]; a.num = n; a.slot = slot; a.mathBoss = true; a.sp = 0; a.arrive = L.BOSS_ARRIVE;   // sp 0: only this module moves them, never toward Grayson
+  });
+}
+function mathBossTick(dt) {
+  const mb = mathBoss;
+  if (!mb) return newBossSum();
+  if (mb.phase === 'down') {   // answered: he tumbles down, sits dizzy, gets back up; then a new sum
+    if (boss.mode === 'fall') stepBossFall();
+    else if ((boss.mode === 'back' || boss.mode === 'float') && !mb.pending) newBossSum();
+    return;
+  }
+  let live = bossAnswerAliens();
+  if (live.length !== L.BOSS_ANSWERS || live.filter(a => a.num === mb.ans).length !== 1) { spawnBossAnswers(); live = bossAnswerAliens(); }   // never happens in play; a safety net
+  const hint = L.sumHint(mathWait), right = live.find(a => a.num === mb.ans);
+  if (hint === 'count') {   // big help: the right one comes to the front and stays there, and the voice counts the dots
+    const front = live.find(a => a.slot === 0); if (front !== right) { front.slot = right.slot; right.slot = 0; }
+    if (mathWait >= mb.nextCount) { mb.nextCount += L.BOSS_HINT_COUNT; mathSay(L.countSay(mb.a, mb.b)); }
+  } else if ((mb.turnT += dt) >= L.BOSS_TURN) { mb.turnT = 0; for (const a of live) a.slot = (a.slot + live.length - 1) % live.length; }   // next one to the front
+  for (const a of live) { a.x += (slotX(a.slot) - a.x) * Math.min(1, dt * 4); a.arrive = Math.max(0, (a.arrive || 0) - dt); }
+}
+function mathBossShot(a, b) {
+  const mb = mathBoss;
+  if (!mb || mb.phase !== 'ask' || !mathBossOn() || a.arrive > 0) { a.wrong = 0.3; return; }   // just jumped out of the boss: shots bounce, so a held trigger can't answer before he has heard the sum
+  if (L.judgeShot(a.num, mb.ans) === 'right') {
+    mathRight++; impactFx(b, a.x, a.y); killAlien(a); rewardMathRight(a);
+    for (const q of bossAnswerAliens()) { q.dead = true; poof(q.x, q.y, 8); }   // the other minions pop away
+    mb.phase = 'down'; boss.sumSolved = true; mathFlash = 0.8; mathWait = 0;
+    allies.forEach(q => { q.cheerT = 0.9; }); SFX.rescue(); mathSay('Yes! ' + L.numberWord(mb.ans) + '!');
+    if (boss.mode === 'leap' || boss.mode === 'land') mb.pending = true;   // already coming down: dizzy when he lands (mathBossLanded)
+    else bossGo('fall');   // floating (or getting ready to stomp, or going back up): he tumbles down from where he is
+  } else {
+    mathWrong++; a.wrong = 0.5; a.flash = 0.08; SFX.bonk();
+    if (mathSayT <= 0) { mathSayT = 4; mathSay(L.wrongSay(a.num)); }
+  }
+}
+// the tumble: a little hop up, then down to the ground, no goo wave; then he sits dizzy (bossGoDizzy) from exactly where he landed
+function stepBossFall() {
+  const gy = typeof LAND_Y !== 'undefined' ? LAND_Y : FEET - 125, f = boss.mt / L.BOSS_FALL;
+  [boss.x, boss.y] = L.arc(boss.x0, boss.y0, boss.x0, gy, 50, f);
+  if (f >= 1) { boss.y = gy; SFX.boom(); shake = Math.max(shake, 8); dust(boss.x, FEET, 16); bossGoDizzy(); }
+}
+// the sum on his belly: numerals with dots under them (first number blue dots, second orange); once solved, "= answer" in green
+function drawBellySum(a) {
+  const mb = mathBoss; if (!mb || !(a.enter <= 0) || a.dying > 0) return;
+  const c = ctx, solved = !!a.sumSolved, items = [[mb.a, 'n', '#2f6bf0'], ['+', 's'], [mb.b, 'n', '#ff7a1a']];
+  if (solved) items.push(['=', 's'], [mb.ans, 'n', 'both']);
+  const wid = k => (k === 'n' ? 18 : 9), total = items.reduce((s, [, k]) => s + wid(k), 0), pw = total + 8;
+  c.save();
+  c.beginPath(); c.roundRect(-pw / 2, 12, pw, 31, 5); c.fillStyle = solved ? '#e6ffd8' : '#fff'; c.fill(); c.lineWidth = 1.8; c.strokeStyle = solved ? '#2f9a2f' : '#14172e'; c.stroke();
+  c.font = '900 13px "Arial Black", Impact, sans-serif'; c.textAlign = 'center'; c.textBaseline = 'middle';
+  let x = -total / 2;
+  items.forEach(([v, k, col], i) => {
+    const cx = x + wid(k) / 2; c.fillStyle = solved && i === 4 ? '#2f9a2f' : '#14172e'; c.fillText(String(v), cx, k === 'n' ? 22 : 27);
+    if (k === 'n') for (let d = 0; d < v; d++) D.circle(cx + (d - (v - 1) / 2) * 3.5, 36, 1.5, col === 'both' ? (d < mb.a ? '#2f6bf0' : '#ff7a1a') : col);
+    x += wid(k);
+  });
+  c.restore();
+}
+// for the bot tests only: what the numbers-mode boss fight looks like right now
+window.swatMath = () => {
+  const live = bossAnswerAliens(), front = live.find(a => a.slot === 0), mb = mathBoss;
+  return { phase: mb ? mb.phase : null, sum: mb ? [mb.a, mb.b] : null, ans: mb ? mb.ans : null, wait: mathWait, hint: L.sumHint(mathWait), nums: live.map(a => a.num),
+    front: front ? front.num : null, frontReady: !!front && !(front.arrive > 0) && Math.abs(front.x - slotX(0)) < 6, turnLeft: mb ? L.BOSS_TURN - mb.turnT : 0, belly: boss ? boss.num || null : null, bossXY: boss ? [boss.x - camX, boss.y] : null,
+    gap: live.length ? Math.min(...live.map(a => a.x - a.r * 0.8)) - (pl.x + 64) : null, said: mathSaid.slice() };
+};
+
+// ---------- BOSS module: arrival, stomp, goo, waves, damage ----------
+function spawnBoss() { for (const q of aliens) q.num = undefined; boss = { kind: 'boss', hp: L.BOSS_HP, max: L.BOSS_HP, s: 3.2, r: 118, x: camX + W + 260, y: FEET - 230, t: 0, at: 0, prevAt: -1e-6, enter: 1.8, flash: 0, slow: 0, dying: 0, minion: 5 }; say('Uh oh! Here comes the big boss!'); SFX.boom(); shake = 10; }
+function hitBoss(dmg) {
+  if (!boss || boss.dying > 0 || boss.enter > 0) return;
+  if (!(boss.dizzy > 0)) { boss.shieldHit = 0.25; if (clock - (boss.clankAt || -9) > 0.15) { boss.clankAt = clock; quiet(SFX.clank, 0.5); } return; }   // shield up: shots bounce off
+  const r = L.bossDamage(boss.hp, dmg, boss.floor); boss.hp = r.hp; boss.flash = 0.1; SFX.bossHit(); hitStop = Math.max(hitStop, 0.03);
+  if (r.pieceDone && boss.hp > 0) { boss.dizzy = 0; boss.wake = true; SFX.rescue(); }   // a whole piece gone: he wakes up and goes back up
+  if (!boss.half && boss.hp <= boss.max / 2 && boss.hp > 0) {   // half way: his soldier friends cheer and give a heart back
+    boss.half = true; if (me.hearts < L.HEARTS) me.hearts++; SFX.rescue(); say('Your friends cheered you up!');
+    for (let i = 0; i < 14; i++) parts.push({ x: pl.x + 70, y: pl.y - 20 - Math.random() * 120, vx: (Math.random() - 0.5) * 160, vy: -60 - Math.random() * 100, life: 0.9, max: 0.9, kind: 'star', col: '#9cf2ff', sz: 7 + Math.random() * 6, rot: Math.random() * 3 });
+  }
+  if (boss.hp <= 0) { boss.dying = 1.8; goos = []; waves = []; bossDone = true; SFX.boom(); say('You beat the boss!'); me.invuln = 9; for (const a of aliens) if (!a.dead) { a.dead = true; poof(a.x, a.y, 10); }
+    if (loseTimer > 0) { loseTimer = 0; me.hearts = 1; me.alive = true; }   // the boss went down as Grayson lost his last heart: his friends saved him, it counts as a win
+  }
+}
+// ---------- the boss: floats and drops rolling goo balls, and every so often leaps at Grayson (see L.STOMP) ----------
+const LAND_Y = FEET - 125;   // boss centre when his feet touch the ground
+const floatSpot = () => [camX + W - 250 + Math.sin(boss.t * 0.9) * 70, FEET - 230 + Math.sin(boss.t * 1.5) * 30];
+function stepBoss(dt) {
+  const S = L.STOMP; boss.mode = boss.mode || 'float'; boss.mt = (boss.mt || 0) + dt;
+  const go = bossGo;
+  if (boss.mode === 'float') {
+      const [fx, fy] = floatSpot(); boss.x = fx; boss.y = fy;
+      boss.minion -= dt; if (boss.minion <= 0) { boss.minion = L.spawnGap(9, adapt.ease); if (aliens.filter(a => !a.dead).length < 2) spawnAlien('walker', boss.x - 60); }
+      if (boss.stompIn === undefined) boss.stompIn = S.first;
+      if (boss.floatLen === undefined) boss.floatLen = boss.stompIn + boss.mt;   // how long this float lasts, so the balls stop before the stomp
+      const due = L.rollTimes(boss.floatLen, adapt.ease); boss.rolled = boss.rolled || 0;
+      if (boss.rolled < due.length && boss.mt >= due[boss.rolled]) { boss.rolled++; if (loseTimer <= 0) dropRollBall(); }   // a goo ball plops down and rolls at Grayson: jump it
+      boss.stompIn -= dt;
+      if (boss.stompIn <= 0 && loseTimer <= 0) {   // get ready: wobble, flash, and a shadow shows where he will land
+        go('warn'); boss.tx = Math.min(camX + W - 250, pl.x + L.STOMP.ahead); SFX.bonk();   // he lands IN FRONT of Grayson: the only thing to do is jump the wave
+        if (!stompSaid) { stompSaid = true; say('Watch out! Jump over the goo!'); }
+      }
+  } else if (boss.mode === 'warn') {
+    boss.x = boss.x0 + Math.sin(boss.mt * 40) * 6; boss.flash = Math.floor(boss.mt * 8) % 2 ? 0.05 : 0;
+    if (boss.mt >= S.warn) { boss.x = boss.x0; go('leap'); SFX.jump(); }
+  } else if (boss.mode === 'leap') {
+    [boss.x, boss.y] = L.arc(boss.x0, boss.y0, boss.tx, LAND_Y, S.height, boss.mt / S.leap);
+    if (boss.mt >= S.leap) {   // THUMP: shake, dust, and a goo wave rolls out each way
+      go('land'); SFX.boom(); shake = Math.max(shake, 12); dust(boss.x, FEET, 18);
+      const v = S.waveSpeed;   // never slowed down: a slower wave stays under him longer than a jump lasts
+      waves.push({ x: boss.x - 110, vx: -v, t: 0 }, { x: boss.x + 110, vx: v, t: 0 });
+    }
+  } else if (boss.mode === 'land') {
+    if (boss.mt >= S.land) {
+      if (!mathMode) bossGoDizzy();
+      else mathBossLanded();
+    }
+  } else if (boss.mode === 'dizzy') {   // sits on the ground, seeing stars; the only time he can be hurt
+    boss.dizzy -= dt; boss.y = LAND_Y + Math.sin(boss.mt * 6) * 4;
+    if (boss.dizzy <= 0) { boss.dizzy = 0; go('back'); }
+  } else if (boss.mode === 'back') {
+    const [fx, fy] = floatSpot(); [boss.x, boss.y] = L.arc(boss.x0, boss.y0, fx, fy, S.height * 0.5, boss.mt / S.back);
+    if (boss.mt >= S.back) { go('float'); boss.stompIn = L.bossStompGap(adapt.ease); }
+  }
+  // landing on Grayson hurts (he can always step out of the shadow in time)
+  if ((boss.mode === 'land' && boss.mt < 0.3) && loseTimer <= 0 && hitsRect(boss.x, boss.y + 40, 95)) hurtPlayer();
+}
+function stepWaves(dt) {
+  for (const w of waves) {
+    w.t += dt; w.x += w.vx * dt;
+    if (Math.random() < dt * 10) parts.push({ x: w.x, y: FEET - 10, vx: -w.vx * 0.1, vy: -60, life: 0.4, max: 0.4, kind: 'dot', col: '#7dff5a', sz: 4 });
+    if (loseTimer <= 0 && feetHit(w.x, FEET - 16, L.STOMP.waveR)) { if (hurtPlayer()) { w.dead = true; waveHits++; } }
+    if (w.x < camX - 80 || w.x > camX + W + 80) w.dead = true;
+  }
+  waves = waves.filter(w => !w.dead);
+}
+// switch the boss to another move (float, warn, leap, land, dizzy, back) from where he is now
+function bossGo(m) { boss.mode = m; boss.mt = 0; boss.x0 = boss.x; boss.y0 = boss.y; if (m === 'float') { boss.rolled = 0; boss.floatLen = undefined; } }   // a new float: new goo balls
+// after landing (normal mode): he sits dizzy, the only time he can be hurt
+function bossGoDizzy() { bossGo('dizzy'); boss.dizzy = L.DIZZY_TIME; boss.floor = L.pieceFloor(boss.hp, boss.max); boss.wake = false; if (!boss.saidDizzy) { boss.saidDizzy = true; say("He's dizzy! Shoot him now!"); } }
+// called every step from update() while there is a boss
+function updateBoss(dt) {
+  boss.t += dt; boss.flash = Math.max(0, boss.flash - dt); boss.shieldHit = Math.max(0, (boss.shieldHit || 0) - dt);
+  if (boss.dying > 0) {
+    boss.dying -= dt; if (Math.random() < 0.5) poof(boss.x + (Math.random() - 0.5) * 220, boss.y + (Math.random() - 0.5) * 200, 6, true); shake = Math.max(shake, 6);
+    if (boss.dying <= 0) { poof(boss.x, boss.y, 40, true); boss = null; winLevel(); }
+  } else if (boss.enter > 0) { boss.enter -= dt; boss.x += (camX + W - 250 - boss.x) * Math.min(1, dt * 3); }
+  else stepBoss(dt);
+}
+// a cute goo ball drops from under the boss, lands, and rolls along the ground at Grayson (see L.ROLL)
+function dropRollBall() {
+  const R = L.ROLL, dir = pl.x < boss.x ? -1 : 1;
+  goos.push({ roll: true, x: boss.x + dir * 60, y: boss.y + 60, vx: dir * R.speed, vy: 0, r: R.r, t: 0, spin: 0, squish: 0 }); SFX.goo();
+}
+// goo: the boss's rolling balls (only feet and legs count, like the waves) and the spitters' flying goo
+function stepGoos(dt) {
+for (const g of goos) {
+  g.t += dt; g.x += g.vx * dt;
+  if (g.roll) {
+    const ground = FEET - g.r; g.spin += g.vx * dt / g.r; g.squish = Math.max(0, g.squish - dt * 4);
+    if (g.y < ground) { g.vy += 1800 * dt; g.y += g.vy * dt; if (g.y >= ground) { g.y = ground; g.vy = 0; g.squish = 1; dust(g.x, FEET, 4); } }
+    if (loseTimer <= 0 && feetHit(g.x, g.y, g.r)) { if (hurtPlayer()) { g.dead = true; poof(g.x, g.y, 8); } }
+    if (g.x < camX - 60 || g.x > camX + W + 60) g.dead = true;
+    continue;
+  }
+  g.y += g.vy * dt; if (loseTimer <= 0 && hitsRect(g.x, g.y, g.r)) { if (hurtPlayer()) { g.dead = true; poof(g.x, g.y, 6); } } if (g.x < camX - 60 || g.y > FEET + 40 || g.y < -40) g.dead = true;
+}
+}
+// drawn by drawPlay() between the aliens and the friends
+function drawBossLayer() {
+if (boss && boss.mode === 'warn') {   // where he will land: a dark shadow that grows, with a pulsing ring
+  const g = Math.min(1, boss.mt / L.STOMP.warn); ctx.fillStyle = `rgba(120,0,0,${0.15 + 0.3 * g})`; ctx.beginPath(); ctx.ellipse(boss.tx, FEET + 4, 60 + 70 * g, 18 + 10 * g, 0, 0, TAU); ctx.fill();
+  ctx.strokeStyle = Math.floor(clock * 8) % 2 ? '#ffd93b' : '#ff5a5a'; ctx.lineWidth = 5; ctx.beginPath(); ctx.ellipse(boss.tx, FEET + 4, 130, 28, 0, 0, TAU); ctx.stroke();
+}
+if (boss && boss.mode === 'leap') { const g = Math.min(1, boss.mt / L.STOMP.leap); ctx.fillStyle = `rgba(60,0,0,${0.25 + 0.35 * g})`; ctx.beginPath(); ctx.ellipse(boss.tx, FEET + 4, 130, 28, 0, 0, TAU); ctx.fill(); }
+if (boss) { softShadow(boss.x, FEET + 2, 150); if (boss.mode === 'land') { const q = Math.max(0, 1 - boss.mt / 0.3) * 0.25; ctx.save(); ctx.translate(boss.x, LAND_Y + 125); ctx.scale(1 + q, 1 - q); ctx.translate(-boss.x, -(LAND_Y + 125)); drawAlien(boss, pl.x); ctx.restore(); } else drawAlien(boss, pl.x); }
+if (boss && boss.enter <= 0 && boss.dying <= 0) {
+  if (!(boss.dizzy > 0)) {   // bubble shield while he is not dizzy
+    const a = 0.22 + (boss.shieldHit || 0) * 1.6; ctx.fillStyle = `rgba(170,230,255,${a * 0.5})`; ctx.beginPath(); ctx.arc(boss.x, boss.y - 20, 165, 0, TAU); ctx.fill();
+    ctx.strokeStyle = `rgba(255,255,255,${Math.min(0.95, a + 0.35)})`; ctx.lineWidth = 5; ctx.beginPath(); ctx.arc(boss.x, boss.y - 20, 165, 0, TAU); ctx.stroke(); ctx.lineWidth = 6; ctx.beginPath(); ctx.arc(boss.x, boss.y - 20, 140, 3.7, 4.5); ctx.stroke();
+  } else for (let i = 0; i < 5; i++) { const a = clock * 4 + i * TAU / 5; D.star(boss.x + Math.cos(a) * 90, boss.y - 300 + Math.sin(a) * 22, 16, i % 2 ? '#ffd93b' : '#fff0a0', clock * 5); }   // dizzy: stars spin round his head
+}
+for (const w of waves) { const wb = Math.sin(w.t * 18) * 3; D.blob(w.x, FEET - 14 + wb * 0.3, 34, 20 + wb, '#7dff5a', 9); D.blob(w.x + Math.sign(w.vx) * 10, FEET - 24, 14, 10, '#b4ffa0', 7); D.circle(w.x - 8, FEET - 26, 4, '#e8ffd0'); }
+for (const g of goos) { if (g.roll) drawRollBall(g); else { D.blob(g.x, g.y, g.r, g.r, '#7dff5a', 8); D.circle(g.x - 4, g.y - 5, 4, '#e8ffd0'); D.circle(g.x + g.r * 0.6, g.y + g.r + 4 + Math.sin(g.t * 20) * 2, 3, '#7dff5a'); } }
+}
+// a rolling goo ball: round and green, with spots that turn as it rolls, big googly eyes that stay upright and a smile
+function drawRollBall(g) {
+  const c = ctx, r = g.r, q = g.squish * 0.25; softShadow(g.x, FEET + 2, r * 1.1);
+  c.save(); c.translate(g.x, g.y + r * q); c.scale(1 + q, 1 - q);
+  D.circle(0, 0, r + 3, '#2f9a2a'); D.circle(0, 0, r, '#7dff5a');
+  for (let i = 0; i < 3; i++) { const a = g.spin + i * TAU / 3; D.circle(Math.cos(a) * r * 0.62, Math.sin(a) * r * 0.62, r * 0.2, '#b4ffa0'); }   // spots turn: it is rolling
+  const look = g.vx < 0 ? -1 : 1, wob = Math.sin(g.t * 14) * 1.5;
+  for (const d of [-7, 7]) { D.circle(d, -6, 7, '#fff'); D.circle(d + look * 2.5, -5 + wob, 3.6, '#111'); D.circle(d + look * 2.5 + 1.2, -6.5 + wob, 1.2, '#fff'); }
+  c.strokeStyle = '#175a17'; c.lineWidth = 2.5; c.beginPath(); c.arc(0, 4, 6, 0.25, Math.PI - 0.25); c.stroke();
+  D.circle(-r * 0.5, -r * 0.55, 3, 'rgba(255,255,255,.7)');
+  c.restore();
+}
+
+// ---------- starting a level, spawning, hits, effects, winning ----------
+function startLevel(i, fromCp) {
   levelIdx = i; LV = L.LEVELS[i]; LEVEL_LEN = LV.len; TH = THEMES[LV.id]();
+  const cp = fromCp && checkpoint && checkpoint.level === i ? checkpoint : null; if (!cp) checkpoint = null;
   camX = 0; me = me || L.newPlayer(); L.startLevelPlayer(me);
   pl = { x: 160, y: FEET, vy: 0, onGround: true, buffer: 0, coyote: 0, cd: 0, kick: 0, muzzle: 0, flash: 0, moving: false };
-  bullets = []; aliens = []; goos = []; parts = []; allies = []; boss = null; bossDone = false; shake = 0; nextSpawn = 520; loseTimer = 0; tutorial = i === 0 ? 9 : 4; winT = 0; kills = 0; rescued = 0;
-  bubbles = [0.22, 0.48, 0.74].map(f => ({ x: Math.round(LEVEL_LEN * f), y: FEET - 120, hp: 2, flash: 0 }));
-  state = 'play'; paused = false; input.reset(); bgmStart(); SFX.go(); say(["Let's go, Grayson!", 'Next stop, the Zoo!', 'Marina Bay Sands! Watch out for the big boss!'][i]);
+  bullets = []; aliens = []; goos = []; waves = []; stompSaid = false; parts = []; allies = []; boss = null; bossDone = false; shake = 0; nextSpawn = 520; loseTimer = 0; tutorial = i === 0 ? 9 : 4; winT = 0; kills = 0; rescued = 0; rescuedFriends = []; flyStars = []; hitStop = 0; recoil = 0; screenFlash = 0; combo = { n: 0, last: -99 };
+  mathReset();
+  bubbles = [0.22, 0.48, 0.74].map((f, s) => ({ x: Math.round(LEVEL_LEN * f), y: FEET - 120, hp: 2, flash: 0, friend: L.friendFor(i, s) }));
+  cpFlagT = 0; hurtFlash = 0;
+  if (cp) {   // back at the flag: same friends as when he passed it, bubbles behind the flag are gone
+    pl.x = cp.x + 40; camX = Math.max(0, Math.min(pl.x - 300, camMax())); nextSpawn = camX + W + 260;
+    bubbles = bubbles.filter(q => q.x > cp.x);
+    for (const f of cp.friends) { L.addAlly(allies, f); const a = allies[allies.length - 1]; a.x = pl.x - 88 * allies.length; a.y = FEET - DEPTH * (allies.length - 1); rescued++; rescuedFriends.push(f); }
+  }
+  state = 'play'; paused = false; input.reset(); bgmStart(); SFX.go();
+  say((cp ? `Back at the flag! You can do it, ${CN()}!` : [`Let's go, ${CN()}!`, 'Next stop, the Zoo!', 'Marina Bay Sands! Watch out for the big boss!'][i]) + (mathMode ? ` Shoot the number ${mathTarget}!` : ''));
 }
 function spawnAlien(kind0, at) {
   const p = camX / LEVEL_LEN, pool = ['walker', 'walker'];
@@ -495,90 +976,120 @@ function spawnAlien(kind0, at) {
   const kind = kind0 || pool[(Math.random() * pool.length) | 0];
   const def = { walker: [1, 80, 1, 34], floater: [1, 105, 0.95, 32], big: [3, 55, 1.5, 52], spitter: [2, 65, 1.1, 38] }[kind];
   aliens.push({ kind, hp: def[0], sp: def[1], s: def[2], r: def[3], x: at !== undefined ? at : camX + W + 80, y: FEET - 40, t: Math.random() * 6, slow: 0, flash: 0, spit: 1.8 });
+  mathTagAlien(aliens[aliens.length - 1]);
 }
-function spawnBoss() { boss = { kind: 'boss', hp: L.BOSS_HP, max: L.BOSS_HP, s: 3.2, r: 118, x: camX + W + 260, y: FEET - 230, t: 0, at: 0, prevAt: -1e-6, enter: 1.8, flash: 0, slow: 0, dying: 0, minion: 5 }; say('Uh oh! Here comes the big boss!'); SFX.boom(); shake = 10; }
 function poof(x, y, n = 10, big = false) {
-  for (let i = 0; i < n; i++) { const a = Math.random() * TAU, sp = 90 + Math.random() * 220; parts.push({ x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 90, life: 0.7, max: 0.7, kind: i % 3 ? 'star' : 'dot', col: ['#7dff5a', '#d8ff6a', '#ffe14a', '#ffffff'][i % 4], sz: (big ? 11 : 6) + Math.random() * 5, rot: Math.random() * 3 }); }
+  for (let i = 0; i < n; i++) { const a = Math.random() * TAU, sp = 90 + Math.random() * 220; parts.push({ x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 90, life: 0.7, max: 0.7, kind: i % 3 ? 'star' : 'dot', col: ['#7dff5a', '#d8ff6a', '#ffe14a', '#ffffff', '#ff7ad9', '#5ac8ff'][i % 6], sz: (big ? 11 : 6) + Math.random() * 5, rot: Math.random() * 3 }); }
   parts.push({ x, y, vx: 0, vy: 0, life: 0.4, max: 0.4, kind: 'ring', col: '#d8ff6a', sz: big ? 70 : 20 });
 }
-function killAlien(a) { a.dead = true; kills++; poof(a.x, a.y, 12); SFX.poof(); }
-function hitBoss(dmg) {
-  if (!boss || boss.dying > 0 || boss.enter > 0) return; boss.hp -= dmg; boss.flash = 0.1; SFX.bossHit();
-  if (!boss.half && boss.hp <= boss.max / 2 && boss.hp > 0) {   // half way: his soldier friends repair the shield and give a heart back
-    boss.half = true; L.refillShield(me); if (me.hearts < L.HEARTS) me.hearts++; SFX.rescue(); say('Your friends fixed your shield!');
-    for (let i = 0; i < 14; i++) parts.push({ x: pl.x + 70, y: pl.y - 20 - Math.random() * 120, vx: (Math.random() - 0.5) * 160, vy: -60 - Math.random() * 100, life: 0.9, max: 0.9, kind: 'star', col: '#9cf2ff', sz: 7 + Math.random() * 6, rot: Math.random() * 3 });
-  }
-  if (boss.hp <= 0) { boss.dying = 1.8; goos = []; bossDone = true; SFX.boom(); say('You beat the boss!'); }
+function stepParts(dt) { for (const p of parts) { p.life -= dt; p.x += p.vx * dt; p.y += p.vy * dt; if (p.kind !== 'ring') p.vy += (p.g === undefined ? 600 : p.g) * dt; } parts = parts.filter(p => p.life > 0); }
+function dust(x, y, n) { for (let i = 0; i < n; i++) parts.push({ x: x + (Math.random() - 0.5) * 30, y: y - 2, vx: (Math.random() - 0.5) * 180, vy: -30 - Math.random() * 50, g: 200, life: 0.4, max: 0.4, kind: 'dot', col: 'rgba(236,226,206,.9)', sz: 5 + Math.random() * 5 }); }
+// what a shot looks like where it hits
+function impactFx(b, x, y) {
+  if (!b.ally) hitStop = Math.max(hitStop, L.FEEL[b.id].hitstop);
+  const sp = (k, col, sz, kind = 'dot', vmax = 220) => { for (let i = 0; i < k; i++) { const a = Math.random() * TAU, v = 60 + Math.random() * vmax; parts.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v - 60, life: 0.4, max: 0.4, kind, col, sz: sz + Math.random() * 3, rot: Math.random() * 3 }); } };
+  if (b.id === 'blaster') sp(5, '#ffe14a', 4);
+  else if (b.id === 'sniper') { parts.push({ x, y, vx: 0, vy: 0, life: 0.3, max: 0.3, kind: 'ring', col: '#9cf2ff', sz: 46 }); sp(6, '#e8ffff', 4); }
+  else if (b.id === 'spread') sp(5, '#ff7ad9', 7, 'star');
+  else if (b.id === 'goo') sp(10, '#7dff5a', 6, 'dot', 160);
 }
-function explode(x, y, r, dmg) {
-  SFX.boom(); shake = Math.max(shake, 8); parts.push({ x, y, vx: 0, vy: 0, life: 0.35, max: 0.35, kind: 'ring', col: '#ffb030', sz: r });
-  for (let i = 0; i < 14; i++) { const a = Math.random() * TAU, sp = 100 + Math.random() * 300; parts.push({ x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, life: 0.5, max: 0.5, kind: 'dot', col: ['#ff8a2a', '#ffd23a', '#ffffff'][i % 3], sz: 8 + Math.random() * 8 }); }
-  for (const a of aliens) if (!a.dead && Math.hypot(a.x - x, a.y - y) < r + a.r) { a.hp -= dmg; a.flash = 0.1; if (a.hp <= 0) killAlien(a); }
+// what firing each weapon looks like (the sizes come from L.FEEL, which is tested)
+function fireFx(id, mx, my) {
+  const f = L.FEEL[id]; shake = Math.max(shake, f.shake); recoil = Math.max(recoil, f.recoil);
+  const P = o => parts.push(Object.assign({ life: 0.5, max: 0.5, kind: 'dot', sz: 5, vx: 0, vy: 0 }, o));
+  if (id === 'blaster') P({ x: mx - 40, y: my + 8, vx: -90 - Math.random() * 60, vy: -150, life: 0.45, max: 0.45, col: '#ffd93b', sz: 3.5 });
+  else if (id === 'sniper') { screenFlash = Math.max(screenFlash, 0.2); P({ x: mx, y: my, life: 0.3, max: 0.3, kind: 'ring', col: '#9cf2ff', sz: 70 }); for (let i = 0; i < 4; i++) P({ x: mx - 80, y: my, vx: -60 - Math.random() * 80, vy: -40 - Math.random() * 60, g: -40, life: 0.7, max: 0.7, col: '#d8dde6', sz: 8 + Math.random() * 5 }); }
+  else if (id === 'rocket') { screenFlash = Math.max(screenFlash, 0.1); for (let i = 0; i < 7; i++) P({ x: mx - 90, y: my + 8, vx: -120 - Math.random() * 160, vy: (Math.random() - 0.5) * 80, g: -50, life: 0.7, max: 0.7, col: i % 3 ? '#d8dde6' : '#ffb030', sz: 10 + Math.random() * 8 }); }
+  else if (id === 'spread') for (let i = 0; i < 7; i++) { const a = -0.5 + i / 6; P({ x: mx, y: my, vx: Math.cos(a) * 260, vy: Math.sin(a) * 260, g: 0, life: 0.35, max: 0.35, kind: 'star', col: i % 2 ? '#ff7ad9' : '#ffe0f6', sz: 8, rot: i }); }
+  else P({ x: mx, y: my, vx: 80, vy: -140, life: 0.5, max: 0.5, col: '#7dff5a', sz: 6 });
+}
+function killAlien(a) {
+  a.dead = true; kills++; combo = L.comboStep(combo, clock); const big = a.kind === 'big';
+  poof(a.x, a.y, big ? 22 : 15, big); SFX.poof(L.comboPitch(combo.n)); dropStars(a.x, a.y, big ? 2 : 1);
+  if (big) shake = Math.max(shake, 4);
+  if (allies.length && Math.random() < 0.35) allies[(Math.random() * allies.length) | 0].cheerT = 0.9;   // a friend cheers
+}
+function explode(x, y, r, dmg, ally) {
+  if (ally) { quiet(SFX.boom, 0.4); shake = Math.max(shake, 2.5); }   // a friend's rocket: smaller bang, no freeze or white flash
+  else { SFX.boom(); shake = Math.max(shake, 8); screenFlash = Math.max(screenFlash, 0.22); hitStop = Math.max(hitStop, L.FEEL.rocket.hitstop); }
+  parts.push({ x, y, vx: 0, vy: 0, life: 0.35, max: 0.35, kind: 'ring', col: '#ffb030', sz: r }); parts.push({ x, y, vx: 0, vy: 0, life: 0.5, max: 0.5, kind: 'ring', col: '#fff0a0', sz: r * 1.5 });
+  for (let i = 0; i < (ally ? 8 : 14); i++) { const a = Math.random() * TAU, sp = 100 + Math.random() * 300; parts.push({ x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, life: 0.5, max: 0.5, kind: 'dot', col: ['#ff8a2a', '#ffd23a', '#ffffff'][i % 3], sz: 8 + Math.random() * 8 }); }
+  for (const a of aliens) if (!a.dead && Math.hypot(a.x - x, a.y - y) < r + a.r) { if (mathMode && a.num) mathShot(a, { id: 'rocket' }); else { a.hp -= dmg; a.flash = 0.1; if (a.hp <= 0) killAlien(a); } }
   if (boss && Math.hypot(boss.x - x, boss.y - y) < r + boss.r) hitBoss(dmg);
 }
 function rescue(bb) {
-  bb.dead = true; poof(bb.x, bb.y, 14); SFX.rescue();
-  if (L.addAlly(allies)) { const a = allies[allies.length - 1]; a.x = bb.x; a.y = FEET; rescued++; say(['Thank you, Grayson!', 'You saved me!', 'Yay! I am coming with you!'][rescued - 1] || 'Thank you!'); }
+  bb.dead = true; poof(bb.x, bb.y, 14, true); SFX.rescue();
+  if (L.addAlly(allies, bb.friend)) { const a = allies[allies.length - 1]; a.x = bb.x; a.y = FEET; a.nameT = 2.8; rescued++; rescuedFriends.push(bb.friend); dropStars(bb.x, bb.y, L.RESCUE_STARS); say(`${bb.friend.name} joins the team, with the ${WEAPON_NAME[bb.friend.weapon].toLowerCase()}!`); }
 }
 function hurtPlayer() {
   const r = L.takeHit(me); if (r.ignored) return false;
-  if (r.absorbed) { SFX.clank(); pl.flash = 0.2; shake = Math.max(shake, 6); L.adaptOnHurt(adapt, clock, 'shield'); if (r.shieldBroke) { SFX.crack(); shake = 10; for (let i = 0; i < 10; i++) parts.push({ x: pl.x + 70, y: pl.y - 60 + Math.random() * 40, vx: 60 + Math.random() * 200, vy: -80 - Math.random() * 120, life: 0.8, max: 0.8, kind: 'dot', col: '#9cf2ff', sz: 5 + Math.random() * 6 }); } }
-  else { SFX.hurt(); shake = 12; L.adaptOnHurt(adapt, clock, 'heart'); if (r.out) { loseTimer = 1.0; SFX.lose(); } }
+  SFX.hurt(); shake = 12; hurtFlash = 0.6; L.adaptOnHurt(adapt, clock, 'heart'); if (r.out) { loseTimer = 1.0; SFX.lose(); } else say('Ouch! Be careful!');
+  for (let i = 0; i < 10; i++) { const a = Math.random() * TAU, v = 80 + Math.random() * 160; parts.push({ x: camX + 42 + me.hearts * 40, y: 40, vx: Math.cos(a) * v, vy: Math.sin(a) * v - 80, life: 0.6, max: 0.6, kind: 'dot', col: i % 2 ? '#e8313f' : '#ff9aa2', sz: 5 + Math.random() * 4 }); }   // the lost heart bursts
   return true;
 }
-const hitsRect = (cx, cy, r) => { const l = pl.x - 26, rr = pl.x + 128, tp = pl.y - 168, bt = pl.y; const nx = Math.max(l, Math.min(cx, rr)), ny = Math.max(tp, Math.min(cy, bt)); return Math.hypot(cx - nx, cy - ny) < r; };
+// waves only hurt if they touch his feet and legs: a forgiving jump for a 5-year-old
+const feetHit = (cx, cy, r) => { const l = pl.x - 4, rr = pl.x + 40, tp = pl.y - 40, bt = pl.y; const nx = Math.max(l, Math.min(cx, rr)), ny = Math.max(tp, Math.min(cy, bt)); return Math.hypot(cx - nx, cy - ny) < r; };
+const hitsRect = (cx, cy, r) => { const l = pl.x - 26, rr = pl.x + 64, tp = pl.y - 168, bt = pl.y; const nx = Math.max(l, Math.min(cx, rr)), ny = Math.max(tp, Math.min(cy, bt)); return Math.hypot(cx - nx, cy - ny) < r; };
 function winLevel() {
-  state = 'win'; winT = 0; bgmStop(); SFX.win(); cleared = Math.max(cleared, levelIdx + 1);
-  say(levelIdx === 2 ? 'You saved Singapore! You are a hero, Grayson!' : 'You did it, Grayson! Amazing!');
+  state = 'win'; winT = 0; bgmStop(); SFX.win(); cleared = Math.max(cleared, levelIdx + 1); checkpoint = null;
+  const nu = levelWinStars();
+  const fr = rescuedFriends.map(f => f.name), who = fr.length > 1 ? fr.slice(0, -1).join(', ') + ' and ' + fr[fr.length - 1] : fr[0];
+  say((levelIdx === 2 ? `You saved Singapore! You are a hero, ${CN()}!` : (who ? `${who} say hooray!` : `You did it, ${CN()}! Amazing!`)) + (nu.length ? ' You got a new hat!' : ''));
   for (let i = 0; i < 60; i++) parts.push({ x: camX + Math.random() * W, y: -10 - Math.random() * 200, vx: (Math.random() - 0.5) * 80, vy: 40 + Math.random() * 120, life: 6, max: 6, kind: 'star', col: ['#ffd93b', '#ff7ad9', '#7dff5a', '#5ac8ff'][i % 4], sz: 8 + Math.random() * 8, rot: Math.random() * 3 });
 }
 
+// ---------- one step of play (1/60 s) ----------
 function update(dt) {
   clock += dt; runT += dt;
-  if (state !== 'play' || paused) { for (const p of parts) { p.life -= dt; p.x += p.vx * dt; p.y += p.vy * dt; if (p.kind !== 'ring') p.vy += 600 * dt; } parts = parts.filter(p => p.life > 0); if (state === 'win') winT += dt; return; }
+  starPulse = Math.max(0, starPulse - dt); cpFlagT = Math.max(0, cpFlagT - dt); hurtFlash = Math.max(0, hurtFlash - dt); hatCheerT = Math.max(0, hatCheerT - dt); mathFlash = Math.max(0, mathFlash - dt); screenFlash = Math.max(0, screenFlash - dt * 2);
+  if (state !== 'play' || paused) {
+    stepParts(dt);
+    if (state === 'win') { winT += dt; pl.y = FEET - Math.abs(Math.sin(winT * 5)) * 44; allies.forEach((a, i) => { a.y = FEET - DEPTH * i - Math.abs(Math.sin(winT * 6 + i * 1.2)) * 50; a.moving = false; a.nameT = Math.max(0, (a.nameT || 0) - dt); }); }   // everyone hops for joy
+    return;
+  }
+  if (hitStop > 0) { hitStop -= dt; return; }   // a tiny freeze when a big shot lands
   const k = input.state();
-  L.adaptTick(adapt, dt, clock); L.tickPlayer(me, dt);
-  if (loseTimer > 0) { loseTimer -= dt; if (loseTimer <= 0) { state = 'lose'; bgmStop(); say('Try again!'); } }
+  L.adaptTick(adapt, dt, clock); L.tickPlayer(me, dt); updateFly(dt); mathSayT = Math.max(0, mathSayT - dt); mathTick(dt); recoil = Math.max(0, recoil - dt * 140);
+  if (loseTimer > 0) { loseTimer -= dt; if (loseTimer <= 0) { state = 'lose'; bgmStop(); settleStars(); say('Try again!'); return; } }   // stop here: nothing else may happen on the frame the lose screen starts
   else {
     pl.moving = (k.left || k.right) && pl.onGround;
     pl.x += ((k.right ? 1 : 0) - (k.left ? 1 : 0)) * 235 * dt;
     pl.x = Math.max(camX + 50, Math.min(camX + W - 230, pl.x));
+    if (boss && pl.x > camX + L.BOSS_FIGHT_MAX_X) pl.x = Math.max(camX + L.BOSS_FIGHT_MAX_X, pl.x - 400 * dt);   // in the boss fight he keeps his distance (slides back gently)
     if (k.jump && pl.onGround) SFX.jump();
-    L.stepBody(pl, { jump: k.jump }, dt, FEET);
+    const wasAir = !pl.onGround; L.stepBody(pl, { jump: k.jump }, dt, FEET);
+    if (wasAir && pl.onGround) dust(pl.x + 30, FEET, 7); else if (!wasAir && !pl.onGround) dust(pl.x + 20, FEET, 4);
+    pl.dustT = (pl.dustT || 0) - dt; if (pl.moving && pl.dustT <= 0) { pl.dustT = 0.14; dust(pl.x - 6, FEET, 1); }
     if (pl.x - 300 > camX) camX = Math.min(pl.x - 300, camMax());
     pl.cd -= dt; pl.kick = Math.max(0, pl.kick - dt * 8); pl.muzzle = Math.max(0, pl.muzzle - dt); pl.flash = Math.max(0, pl.flash - dt);
     if (k.shoot && pl.cd <= 0) {
       const w = L.WEAPONS[weaponId], [mx, my] = muzzlePos(weaponId, pl.x, pl.y);
-      bullets.push(...L.fire(weaponId, mx, my)); pl.cd = w.cooldown; pl.kick = 1; pl.muzzle = 0.07; SFX[weaponId]();
+      bullets.push(...L.fire(weaponId, mx, my)); pl.cd = w.cooldown; pl.kick = 1; pl.muzzle = 0.07; SFX[weaponId](); fireFx(weaponId, mx, my);
+    }
+    const cpx = L.lastCheckpoint(LV, pl.x);
+    if (cpx !== null && (!checkpoint || checkpoint.level !== levelIdx || checkpoint.x < cpx)) {   // passed a flag: remember it, cheer
+      checkpoint = { level: levelIdx, x: cpx, friends: rescuedFriends.slice() }; cpFlagT = 1.2; SFX.rescue(); say('Checkpoint!');
+      for (let i = 0; i < 16; i++) parts.push({ x: cpx, y: G - 230, vx: (Math.random() - 0.5) * 260, vy: -80 - Math.random() * 160, life: 0.9, max: 0.9, kind: 'star', col: ['#ffd93b', '#7dff5a', '#5ac8ff'][i % 3], sz: 7 + Math.random() * 5, rot: Math.random() * 3 });
     }
     if (!LV.boss && pl.x >= LEVEL_LEN) winLevel();
   }
   tutorial = Math.max(0, tutorial - dt);
   // the boss arrives when the screen reaches the end of the last level
   if (LV.boss && !boss && !bossDone && camX >= camMax() - 2) spawnBoss();
+  // (math mode: every wave has a decoy with a different number)
   // aliens appear as the screen moves forward; further apart when the game is easing up
   while (!boss && camX + W + 80 >= nextSpawn && nextSpawn < LEVEL_LEN - 300) {
-    if (aliens.filter(a => !a.dead).length < 5) { spawnAlien(); if (Math.random() < 0.25) { spawnAlien(); aliens[aliens.length - 1].x += 120; } }
+    if (aliens.filter(a => !a.dead).length < 5) { spawnAlien(); if (mathMode || Math.random() < 0.25) { spawnAlien(); aliens[aliens.length - 1].x += 130; } }
     nextSpawn += L.spawnGap(330, adapt.ease) * (0.8 + Math.random() * 0.5);
   }
   // the boss
-  if (boss) {
-    boss.t += dt; boss.flash = Math.max(0, boss.flash - dt);
-    if (boss.dying > 0) {
-      boss.dying -= dt; if (Math.random() < 0.5) poof(boss.x + (Math.random() - 0.5) * 220, boss.y + (Math.random() - 0.5) * 200, 6, true); shake = Math.max(shake, 6);
-      if (boss.dying <= 0) { poof(boss.x, boss.y, 40, true); boss = null; winLevel(); }
-    } else if (boss.enter > 0) { boss.enter -= dt; boss.x += (camX + W - 250 - boss.x) * Math.min(1, dt * 3); }
-    else {
-      boss.x = camX + W - 250 + Math.sin(boss.t * 0.9) * 70; boss.y = FEET - 230 + Math.sin(boss.t * 1.5) * 30;
-      boss.at += dt; const n = L.bossShotsDue(boss.prevAt, boss.at, adapt.ease); boss.prevAt = boss.at;
-      for (let i = 0; i < n && loseTimer <= 0; i++) { const dx = pl.x + 60 - (boss.x - 90), dy = pl.y - 90 - (boss.y + 20), d = Math.hypot(dx, dy), v = L.alienSpeed(185, adapt.ease); goos.push({ x: boss.x - 90, y: boss.y + 20, vx: dx / d * v, vy: dy / d * v, r: 21, t: 0 }); SFX.goo(); }
-      boss.minion -= dt; if (boss.minion <= 0) { boss.minion = L.spawnGap(9, adapt.ease); if (aliens.filter(a => !a.dead).length < 2) spawnAlien('walker', boss.x - 60); }
-    }
-  }
+  if (boss) updateBoss(dt);
+  stepWaves(dt);
   // aliens
   for (const a of aliens) {
     if (a.dead) continue;
-    a.t += dt; a.flash = Math.max(0, a.flash - dt); a.slow = Math.max(0, a.slow - dt);
+    a.t += dt; a.flash = Math.max(0, a.flash - dt); a.slow = Math.max(0, a.slow - dt); a.wrong = Math.max(0, (a.wrong || 0) - dt);
+    if (a.slow > 0 && Math.random() < dt * 8) parts.push({ x: a.x + (Math.random() - 0.5) * 40, y: a.y, vx: 0, vy: 40, life: 0.5, max: 0.5, kind: 'dot', col: '#7dff5a', sz: 5 });   // slimed aliens drip
     const sp = L.alienSpeed(a.sp, adapt.ease) * (a.slow > 0 ? 0.4 : 1);
     if (a.kind === 'spitter') { a.x = Math.max(a.x - sp * dt, camX + W - 170); a.y = FEET - 125 + Math.sin(a.t * 2) * 14; a.spit -= dt * (a.slow > 0 ? 0.4 : 1); if (a.spit <= 0 && a.x < camX + W - 20 && loseTimer <= 0) { a.spit = L.spawnGap(2.8, adapt.ease); const dx = pl.x + 60 - a.x, dy = pl.y - 90 - a.y, d = Math.hypot(dx, dy), v = L.alienSpeed(210, adapt.ease); goos.push({ x: a.x - 30, y: a.y + 8, vx: dx / d * v, vy: dy / d * v, r: 15, t: 0 }); } }
     else a.x -= sp * dt;
@@ -588,15 +1099,15 @@ function update(dt) {
     if (loseTimer <= 0 && hitsRect(a.x, a.y, a.r * 0.8)) { if (hurtPlayer()) { a.dead = true; poof(a.x, a.y, 8); } }
     if (a.x < camX - 160) a.dead = true;
   }
-  for (const g of goos) { g.t += dt; g.x += g.vx * dt; g.y += g.vy * dt; if (loseTimer <= 0 && hitsRect(g.x, g.y, g.r)) { if (hurtPlayer()) { g.dead = true; poof(g.x, g.y, 6); } } if (g.x < camX - 60 || g.y > FEET + 40 || g.y < -40) g.dead = true; }
+  stepGoos(dt);
   // allies run beside Grayson and shoot with him
   allies.forEach((a, i) => {
-    const want = Math.max(camX + 30, pl.x - 78 * (i + 1)); a.x += (want - a.x) * Math.min(1, dt * 6); a.t += dt; a.flash = Math.max(0, a.flash - dt);
-    a.moving = Math.abs(want - a.x) > 8 || pl.moving; a.air = !pl.onGround; a.y = FEET - (pl.onGround ? 0 : (FEET - pl.y) * 0.5);
+    const want = Math.max(camX + 30, pl.x - 88 * (i + 1)); a.x += (want - a.x) * Math.min(1, dt * 6); a.t += dt; a.flash = Math.max(0, a.flash - dt); a.nameT = Math.max(0, (a.nameT || 0) - dt); a.cheerT = Math.max(0, (a.cheerT || 0) - dt);
+    a.moving = Math.abs(want - a.x) > 8 || pl.moving; a.air = !pl.onGround; a.y = FEET - DEPTH * i - (pl.onGround ? 0 : (FEET - pl.y) * 0.5);   // each friend stands a step further back, so every gun shows
     a.cd -= dt;
     if (a.cd <= 0 && loseTimer <= 0) {
-      const tg = aliens.find(q => !q.dead && q.x > a.x + 60 && q.x < camX + W) || (boss && boss.dying <= 0 && boss.enter <= 0 ? boss : null);
-      if (tg) { const b = L.fire('blaster', a.x + 98 * 1.15, a.y - 117 * 1.15); b.forEach(q => { q.ally = true; q.r = 8; }); bullets.push(...b); a.cd = 1.1 + 0.25 * i; a.flash = 0.07; SFX.ally(); } else a.cd = 0.2;
+      const tg = (mathMode ? null : aliens.find(q => !q.dead && q.x > a.x + 60 && q.x < camX + W)) || (boss && boss.dying <= 0 && boss.enter <= 0 && boss.dizzy > 0 ? boss : null);
+      if (tg) { const wpn = (a.friend && a.friend.weapon) || 'blaster', [mx, my] = allyMuzzle(a); bullets.push(...L.allyFire(wpn, mx, my)); a.cd = L.allyCooldown(wpn, i); a.flash = 0.09; quiet(SFX[wpn]); } else a.cd = 0.2;
     }
   });
   // bullets: gently steered toward the nearest alien, boss or rescue bubble ahead, then hit-tested
@@ -605,30 +1116,39 @@ function update(dt) {
     let tgt = null, best = 1e9;
     for (const a of aliens) if (!a.dead && a.x > b.x + 20 && a.x < camX + W + 40 && Math.abs(a.y - b.y) < 400) { const d = a.x - b.x; if (d < best) { best = d; tgt = a; } }
     if (boss && boss.dying <= 0 && boss.x > b.x + 20 && boss.x - b.x < best) { best = boss.x - b.x; tgt = boss; }
-    if (!tgt) for (const q of bubbles) if (!q.dead && q.x > b.x + 20 && q.x - b.x < 700 && Math.abs(q.y - b.y) < 300 && q.x - b.x < best) { best = q.x - b.x; tgt = q; }
+    if (!tgt && !b.ally) for (const q of bubbles) if (!q.dead && q.x > b.x + 20 && q.x - b.x < 700 && Math.abs(q.y - b.y) < 300 && q.x - b.x < best) { best = q.x - b.x; tgt = q; }
     L.steerBullet(b, tgt, b.id === 'sniper' ? 9 : 4.5, dt);
+    b.tr = (b.tr || 0) - dt;   // trails: rockets smoke, spread leaves pink stars, goo drips
+    if (b.tr <= 0) {
+      if (b.id === 'rocket') { b.tr = 0.03; parts.push({ x: b.x - 24, y: b.y, vx: -40, vy: -20 + Math.random() * 20, g: -60, life: 0.5, max: 0.5, kind: 'dot', col: Math.random() < 0.4 ? '#ffb030' : '#cfd2d8', sz: 9 + Math.random() * 5 }); }
+      else if (b.id === 'spread') { b.tr = 0.05; parts.push({ x: b.x, y: b.y, vx: 0, vy: 0, g: 20, life: 0.4, max: 0.4, kind: 'star', col: '#ff9ae6', sz: 6, rot: Math.random() * 3 }); }
+      else if (b.id === 'goo') { b.tr = 0.05; parts.push({ x: b.x - 6, y: b.y + 4, vx: -30, vy: 0, life: 0.5, max: 0.5, kind: 'dot', col: '#7dff5a', sz: 5 }); }
+    }
     b.x += b.vx * dt; b.y += b.vy * dt;
     for (const a of aliens) {
       if (a.dead || b.dead || b.hit.includes(a) || Math.hypot(a.x - b.x, a.y - b.y) > a.r + b.r) continue;
-      if (b.splash) { explode(b.x, b.y, b.splash, b.dmg); b.dead = true; break; }
-      a.hp -= b.dmg; a.flash = 0.1; if (b.slow) a.slow = 3.5; if (b.pierce) b.hit.push(a); else b.dead = true;
+      if (b.splash) { explode(b.x, b.y, b.splash, b.dmg, b.ally); b.dead = true; break; }
+      if (mathMode && a.num) { mathShot(a, b); if (b.pierce) b.hit.push(a); else b.dead = true; continue; }
+      impactFx(b, b.x, b.y); a.hp -= b.dmg; a.flash = 0.1; if (b.slow) a.slow = 3.5; if (b.pierce) b.hit.push(a); else b.dead = true;
       if (a.hp <= 0) killAlien(a); else tone(400, 0.05, 'square', 0.04);
     }
     if (boss && !b.dead && !b.hit.includes(boss) && boss.dying <= 0 && Math.hypot(boss.x - b.x, boss.y - b.y) < boss.r + b.r) {
-      if (b.splash) { explode(b.x, b.y, b.splash, b.dmg); b.dead = true; } else { hitBoss(b.dmg); if (b.slow) boss.slow = 2; if (b.pierce) b.hit.push(boss); else b.dead = true; }
+      if (!(boss.dizzy > 0)) { b.dead = true; hitBoss(0); for (let i = 0; i < 4; i++) parts.push({ x: b.x, y: b.y, vx: -80 - Math.random() * 160, vy: (Math.random() - 0.5) * 200, life: 0.3, max: 0.3, kind: 'star', col: '#cfe8ff', sz: 5, rot: i }); }   // bounces off the shield
+      else if (b.splash) { explode(b.x, b.y, b.splash, b.dmg, b.ally); b.dead = true; } else { hitBoss(b.dmg); if (b.slow) boss.slow = 2; if (b.pierce) b.hit.push(boss); else b.dead = true; }
     }
     for (const q of bubbles) {
-      if (q.dead || b.dead || b.hit.includes(q) || Math.hypot(q.x - b.x, q.y - b.y) > 52 + b.r) continue;
-      q.hp -= b.dmg; q.flash = 0.2; tone(900, 0.06, 'triangle', 0.05); if (b.splash) { explode(b.x, b.y, b.splash, b.dmg); b.dead = true; } else if (b.pierce) b.hit.push(q); else b.dead = true;
+      if (b.ally || q.dead || b.dead || b.hit.includes(q) ||   // only Grayson frees a friend (friends' shots pass through bubbles)
+          Math.hypot(q.x - b.x, q.y - b.y) > 52 + b.r) continue;
+      q.hp -= b.dmg; q.flash = 0.2; tone(900, 0.06, 'triangle', 0.05); if (b.splash) { explode(b.x, b.y, b.splash, b.dmg, b.ally); b.dead = true; } else if (b.pierce) b.hit.push(q); else b.dead = true;
       if (q.hp <= 0) rescue(q);
     }
-    if (b.x > camX + W + 120 || b.x < camX - 100 || b.y < -50 || b.y > H || b.life <= 0) { if (b.splash && !b.dead && b.life <= 0) explode(b.x, b.y, b.splash, b.dmg); b.dead = true; }
+    if (b.x > camX + W + 120 || b.x < camX - 100 || b.y < -50 || b.y > H || b.life <= 0) { if (b.splash && !b.dead && b.life <= 0) explode(b.x, b.y, b.splash, b.dmg, b.ally); b.dead = true; }
   }
   for (const q of bubbles) q.flash = Math.max(0, q.flash - dt);
   bullets = bullets.filter(b => !b.dead); aliens = aliens.filter(a => !a.dead); goos = goos.filter(g => !g.dead); bubbles = bubbles.filter(q => !q.dead);
-  for (const p of parts) { p.life -= dt; p.x += p.vx * dt; p.y += p.vy * dt; if (p.kind !== 'ring') p.vy += 600 * dt; }
-  parts = parts.filter(p => p.life > 0); shake = Math.max(0, shake - dt * 30);
+  stepParts(dt); shake = Math.max(0, shake - dt * 30); ensureTarget();
 }
+
 
 // ---------- screens ----------
 function keycap(x, y, w, h, glyph) {
@@ -646,7 +1166,7 @@ function keycap(x, y, w, h, glyph) {
 function keyHints(y) { keycap(330, y + 28, 52, 46, 'L'); keycap(388, y + 28, 52, 46, 'R'); keycap(359, y - 24, 52, 46, 'U'); keycap(500, y + 28, 200, 46, 'S'); }
 function dim(a) { ctx.fillStyle = `rgba(10,12,30,${a})`; ctx.fillRect(0, 0, W, H); }
 function bigText(s, x, y, size, col) { ctx.font = `900 ${size}px "Arial Black", Impact, sans-serif`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.lineJoin = 'round'; ctx.strokeStyle = '#14172e'; ctx.lineWidth = size / 6; ctx.strokeText(s, x, y); ctx.fillStyle = col; ctx.fillText(s, x, y); }
-const poseOf = (weapon, extra) => Object.assign({ t: clock, moving: false, air: false, weapon, shield: 3, kick: 0, flash: 0, muzzle: 0, alpha: 1 }, extra);
+const poseOf = (weapon, extra) => Object.assign({ t: clock, moving: false, air: false, weapon, kick: 0, flash: 0, muzzle: 0, alpha: 1, char: charId, hat: hatId }, extra);
 function levelIcon(id, x, y, s) {
   ctx.save(); ctx.translate(x, y); ctx.scale(s, s);
   if (id === 'hdb') { D.box(-24, -30, 48, 60, 16, '#e9d4a8'); ctx.fillStyle = '#4f86b4'; for (let r = 0; r < 3; r++) for (let q = 0; q < 2; q++) ctx.fillRect(-16 + q * 20, -22 + r * 18, 12, 11); }
@@ -656,11 +1176,56 @@ function levelIcon(id, x, y, s) {
 }
 function drawTitle() {
   drawBackdrop(0, clock, HDB_THEME); softShadow(230, FEET, 90);
-  drawGrayson(230, FEET, poseOf('blaster', { s: 1.9 }));
-  bigText('GRAYSON', 600, 130 + Math.sin(clock * 2) * 4, 104, '#ffd93b');
-  D.star(380, 215, 26, '#ffd93b', clock); D.star(820, 215, 26, '#ffd93b', -clock);
-  for (let i = 0; i < 3; i++) D.heart(510 + i * 90, 290, 3.2, true);
-  if (Math.floor(clock * 2) % 2 === 0) keycap(470, 400, 260, 56, 'S');
+  drawGrayson(170, FEET, poseOf('blaster', { s: 1.9, char: 'grayson', hat: 'none' })); drawGrayson(700, FEET, poseOf('spread', { s: 1.9, char: 'scarlett', hat: 'none' }));
+  bigText('GRAYSON', 480, 80 + Math.sin(clock * 2) * 4, 96, '#ffd93b'); bigText('& SCARLETT', 480, 168 + Math.sin(clock * 2 + 1) * 4, 56, '#ff9ad0');
+  D.star(240, 140, 26, '#ffd93b', clock); D.star(720, 140, 26, '#ffd93b', -clock);
+  for (let i = 0; i < 3; i++) D.heart(410 + i * 70, 300, 3, true);
+  if (Math.floor(clock * 2) % 2 === 0) keycap(375, 400, 230, 56, 'S');
+}
+function hatIcon(id, x, y, owned, on) {
+  ctx.save(); ctx.translate(x, y);
+  ctx.fillStyle = on ? '#2d3b78' : '#1d2342'; ctx.fillRect(-36, -34, 72, 68); ctx.lineWidth = on ? 5 : 2; ctx.strokeStyle = on ? '#ffd93b' : '#4a557f'; ctx.strokeRect(-36, -34, 72, 68);
+  ctx.scale(0.8, 0.8);
+  if (id === 'none') { ctx.strokeStyle = '#e8dcb0'; ctx.lineWidth = 6; ctx.beginPath(); ctx.arc(0, 0, 18, 0, TAU); ctx.moveTo(-13, 13); ctx.lineTo(13, -13); ctx.stroke(); }
+  else { ctx.globalAlpha = owned ? 1 : 0.4; if (!owned) ctx.filter = 'brightness(0)'; drawHat(id, 0, 14); ctx.filter = 'none'; ctx.globalAlpha = 1; }
+  ctx.restore();
+}
+function drawCharSelect() {
+  drawBackdrop(0, clock, HDB_THEME); dim(0.5);
+  L.CHARACTERS.forEach((id, i) => {
+    const on = i === charSel, cx = 260 + i * 440, bob = on ? Math.sin(clock * 6) * 4 : 0;
+    ctx.save(); ctx.translate(cx, 0); ctx.fillStyle = on ? '#2d3b78' : '#1d2342'; ctx.fillRect(-190, 24, 380, 396); ctx.lineWidth = on ? 8 : 3; ctx.strokeStyle = on ? '#ffd93b' : '#4a557f'; ctx.strokeRect(-190, 24, 380, 396); ctx.restore();
+    softShadow(cx, 390, 90);
+    drawGrayson(cx - 80, 390 + bob, poseOf('blaster', { s: 1.6, char: id, moving: on, t: clock }));
+    bigText(L.CHAR_NAMES[id].toUpperCase(), cx, 404, 30, on ? (id === 'scarlett' ? '#ff9ad0' : '#ffd93b') : '#8a93b8');
+  });
+  D.star(480, 62, 22, '#ffd93b'); bigText(String(stars), 480, 104, 30, '#fff');
+  const shelf = gradOwned ? [...L.HATS.map(h => h.id), L.GRAD_HAT] : L.HATS.map(h => h.id);   // the graduation cap shows only once earned
+  const fit = Math.min(1, 432 / (shelf.length * 72));   // 7 hats: shrink the row so it stays between the arrow keys and the Space button
+  ctx.save(); ctx.translate(500, 478); ctx.scale(fit, fit);
+  shelf.forEach((id, i) => { const h = L.HATS.find(q => q.id === id); hatIcon(id, (i - (shelf.length - 1) / 2) * 72, 0, h ? stars >= h.cost : true, hatId === id); });
+  ctx.restore();
+  keycap(24, 462, 52, 46, 'L'); keycap(82, 462, 52, 46, 'R'); keycap(152, 462, 52, 46, 'U'); keycap(210, 462, 52, 46, 'D'); keycap(740, 462, 200, 46, 'S');
+}
+function drawModeSelect() {
+  drawBackdrop(0, clock, HDB_THEME); dim(0.55);
+  [0, 1].forEach(i => {
+    const on = i === modeSel, cx = 270 + i * 420, cy = 235 + (on ? Math.sin(clock * 6) * 5 : 0);
+    ctx.save(); ctx.translate(cx, cy); ctx.scale(on ? 1.06 : 1, on ? 1.06 : 1);
+    ctx.fillStyle = on ? '#2d3b78' : '#1d2342'; ctx.fillRect(-190, -190, 380, 380); ctx.lineWidth = on ? 8 : 3; ctx.strokeStyle = on ? '#ffd93b' : '#4a557f'; ctx.strokeRect(-190, -190, 380, 380);
+    if (i === 0) {   // normal: shoot the alien
+      drawAlien({ x: 80, y: 70, s: 1.6, t: clock, kind: 'walker', flash: 0, slow: 0 }, -999);
+      ctx.fillStyle = '#ffe14a'; ctx.beginPath(); ctx.roundRect(-150, 62, 80, 16, 8); ctx.fill(); ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.roundRect(-140, 66, 50, 6, 3); ctx.fill();
+      D.star(-30, 70, 22 + Math.sin(clock * 8) * 3, '#fff0a0'); D.star(-30, 70, 12, '#ffb030');
+    } else {         // numbers: match the dots to the number the alien carries
+      ctx.fillStyle = 'rgba(10,10,20,.7)'; ctx.fillRect(-175, 20, 150, 100); ctx.strokeStyle = '#e8dcb0'; ctx.lineWidth = 3; ctx.strokeRect(-175, 20, 150, 100);
+      for (const [dx, dy] of L.dotLayout(3)) D.circle(-150 + dx * 40 + 12, 70 + dy * 38, 15, '#ffd93b');
+      D.poly([[-12, 50], [20, 70], [-12, 90]], '#ffd93b');
+      drawAlien({ x: 100, y: 90, s: 1.5, t: clock, kind: 'walker', flash: 0, slow: 0, num: 3 }, -999);
+    }
+    ctx.restore();
+  });
+  keycap(330, 462, 52, 46, 'L'); keycap(388, 462, 52, 46, 'R'); keycap(500, 462, 200, 46, 'S');
 }
 function drawWeaponSelect() {
   drawBackdrop(0, clock, HDB_THEME); dim(0.55);
@@ -694,19 +1259,28 @@ function drawLevelSelect() {
   });
   keycap(330, 462, 52, 46, 'L'); keycap(388, 462, 52, 46, 'R'); keycap(500, 462, 200, 46, 'S');
 }
+
+// ---------- hearts, stars, progress bar, flags ----------
 function drawHUD() {
-  ctx.fillStyle = 'rgba(10,10,20,.62)'; ctx.fillRect(14, 12, 150, 118); ctx.strokeStyle = '#e8dcb0'; ctx.lineWidth = 3; ctx.strokeRect(14, 12, 150, 118);
+  ctx.fillStyle = 'rgba(10,10,20,.62)'; ctx.fillRect(14, 12, 150, 100); ctx.strokeStyle = '#e8dcb0'; ctx.lineWidth = 3; ctx.strokeRect(14, 12, 150, 100);
   for (let i = 0; i < 3; i++) D.heart(42 + i * 40, 40, 1.6, i < me.hearts);
-  for (let i = 0; i < 3; i++) { const on = i < me.shield, x = 28 + i * 40; D.poly([[x, 64], [x + 24, 64], [x + 24, 84], [x + 12, 96], [x, 84]], on ? '#6fc2ff' : '#2a3a55'); if (on) D.poly([[x, 64], [x + 8, 64], [x + 8, 88], [x, 84]], '#bfe8ff'); }
-  for (let i = 0; i < 3; i++) { const x = 40 + i * 40, got = i < rescued; D.circle(x, 114, 11, got ? '#17171d' : '#2a3a55'); if (got) { ctx.fillStyle = '#000'; ctx.fillRect(x - 8, 111, 16, 5); D.star(x + 12, 104, 6, '#ffd93b'); } }
+
+  for (let i = 0; i < 3; i++) { const x = 40 + i * 40, fr = rescuedFriends[i]; D.circle(x, 84, 11, fr ? '#17171d' : '#2a3a55'); if (fr) { ctx.fillStyle = '#000'; ctx.fillRect(x - 8, 81, 16, 5); D.star(x + 12, 74, 6, fr.color); } }
   ctx.fillStyle = 'rgba(10,10,20,.62)'; ctx.fillRect(W - 300, 14, 286, 44); ctx.strokeStyle = '#e8dcb0'; ctx.strokeRect(W - 300, 14, 286, 44);
   const pr = LV.boss ? Math.min(1, camX / camMax()) : Math.min(1, pl.x / LEVEL_LEN);
   ctx.fillStyle = '#5a6a8a'; ctx.fillRect(W - 280, 34, 220, 6); ctx.fillStyle = '#7dff5a'; ctx.fillRect(W - 280, 34, 220 * pr, 6);
   D.circle(W - 280 + 220 * pr, 37, 10, '#2f6bf0'); D.star(W - 40, 36, 15, '#ffd93b');
   if (boss && boss.enter <= 0) {
     const f = Math.max(0, boss.hp / boss.max); ctx.fillStyle = 'rgba(10,10,20,.7)'; ctx.fillRect(W / 2 - 190, 70, 380, 34); ctx.strokeStyle = '#e8dcb0'; ctx.strokeRect(W / 2 - 190, 70, 380, 34);
-    ctx.fillStyle = '#3a4a3a'; ctx.fillRect(W / 2 - 150, 80, 330, 14); ctx.fillStyle = f > 0.3 ? '#7dff5a' : '#ffb030'; ctx.fillRect(W / 2 - 150, 80, 330 * f, 14); D.circle(W / 2 - 170, 87, 12, '#4fd13f'); D.circle(W / 2 - 174, 84, 3.5, '#fff'); D.circle(W / 2 - 165, 84, 3.5, '#fff');
+    ctx.fillStyle = '#3a4a3a'; ctx.fillRect(W / 2 - 150, 80, 330, 14); ctx.fillStyle = f > 0.3 ? '#7dff5a' : '#ffb030'; ctx.fillRect(W / 2 - 150, 80, 330 * f, 14); ctx.fillStyle = '#14172e'; for (let k = 1; k < L.BOSS_PIECES; k++) ctx.fillRect(W / 2 - 150 + 330 * k / L.BOSS_PIECES - 2, 78, 4, 18); D.circle(W / 2 - 170, 87, 12, '#4fd13f'); D.circle(W / 2 - 174, 84, 3.5, '#fff'); D.circle(W / 2 - 165, 84, 3.5, '#fff');
   }
+  { // stars collected, and how close the next hat is
+    const sc = 1 + starPulse * 1.6; ctx.save(); ctx.translate(36, 140); ctx.scale(sc, sc); D.star(0, 0, 15, '#ffd93b'); D.star(0, 0, 8, '#fff0a0'); ctx.restore(); bigText(String(stars), 98, 142, 28, '#fff');
+    const nx = L.HATS.find(h => h.cost > stars);
+    if (nx) { const lo = [...L.HATS].reverse().find(h => h.cost <= stars).cost, f = (stars - lo) / (nx.cost - lo); ctx.fillStyle = 'rgba(10,10,20,.62)'; ctx.fillRect(18, 162, 146, 12); ctx.fillStyle = '#ffd93b'; ctx.fillRect(20, 164, 142 * f, 8); }
+  }
+  drawMathHud();
+  if (hatCheerT > 0) { const s2 = 2.4 + Math.sin(clock * 10) * 0.15; ctx.save(); ctx.translate(W / 2, 230); ctx.scale(s2, s2); D.circle(0, -12, 36, 'rgba(255,255,255,.2)'); drawHat(hatId, 0, 12); ctx.restore(); D.star(W / 2 - 110, 200, 18, '#ffd93b', clock * 3); D.star(W / 2 + 110, 200, 18, '#ffd93b', -clock * 3); }
   if (muted) { ctx.fillStyle = '#fff'; ctx.font = '20px sans-serif'; ctx.textAlign = 'left'; ctx.fillText('x', 20, H - 18); }
   if (tutorial > 0) { ctx.globalAlpha = Math.min(1, tutorial); keyHints(H - 130); ctx.globalAlpha = 1; }
 }
@@ -716,28 +1290,43 @@ function drawGate() {
   for (let i = 0; i < 10; i++) for (let j = 0; j < 2; j++) D.poly([[gx - 74 + i * 15.2, G - 260 + j * 15], [gx - 74 + (i + 1) * 15.2, G - 260 + j * 15], [gx - 74 + (i + 1) * 15.2, G - 245 + j * 15], [gx - 74 + i * 15.2, G - 245 + j * 15]], (i + j) % 2 ? '#101018' : '#f4f4f4');
   D.star(gx, G - 330 + Math.sin(clock * 3) * 6, 56, '#ffd93b', Math.sin(clock) * 0.2); D.star(gx, G - 330 + Math.sin(clock * 3) * 6, 30, '#fff0a0');
 }
+function drawFlags() {
+  for (const cx of L.checkpoints(LV)) {
+    const x = cx - camX; if (x < -120 || x > W + 120) continue;
+    const got = checkpoint && checkpoint.level === levelIdx && checkpoint.x >= cx, up = got ? Math.min(1, (1.2 - cpFlagT) / 0.5) : 0;
+    D.box(cx - 5, G - 250, 10, 250, 8, '#e0e0e8'); D.circle(cx, G - 254, 9, '#ffd93b');
+    const fy = G - 70 - up * 170, wave = Math.sin(clock * 6) * 5;
+    D.poly([[cx + 5, fy - 34], [cx + 80, fy - 26 + wave], [cx + 70, fy - 4 + wave], [cx + 5, fy]], got ? '#7dff5a' : '#ff5a5a');
+    D.star(cx + 38, fy - 17 + wave * 0.6, 11, got ? '#fff' : '#ffd0d0');
+  }
+}
+
+// ---------- drawing the level, the end screens, render ----------
 function drawPlay() {
   ctx.save();
   if (shake > 0) ctx.translate((Math.random() - 0.5) * shake, (Math.random() - 0.5) * shake);
   drawBackdrop(camX, clock);
   ctx.save(); ctx.translate(-camX, 0);
-  drawGate();
+  drawGate(); drawFlags();
   softShadow(pl.x + 40, FEET + 2, 70 - (FEET - pl.y) * 0.15);
-  for (const a of allies) softShadow(a.x + 30, FEET + 2, 55);
+  allies.forEach((a, i) => softShadow(a.x + 30, FEET - DEPTH * i + 2, 55));
   for (const a of aliens) softShadow(a.x, FEET + 2, a.r * 0.9);
   for (const q of bubbles) drawBubble(q, clock);
   for (const a of aliens) drawAlien(a, pl.x);
-  if (boss) { softShadow(boss.x, FEET + 2, 150); drawAlien(boss, pl.x); }
-  for (const g of goos) { D.blob(g.x, g.y, g.r, g.r, '#7dff5a', 8); D.circle(g.x - 4, g.y - 5, 4, '#e8ffd0'); D.circle(g.x + g.r * 0.6, g.y + g.r + 4 + Math.sin(g.t * 20) * 2, 3, '#7dff5a'); }
-  for (const a of allies) drawSoldierSide(a.x, a.y, a);
+  drawBossLayer();   // boss, his shadow and shield, goo waves and goo balls
+  for (let i = allies.length - 1; i >= 0; i--) drawSoldierSide(allies[i].x, allies[i].y, allies[i]);   // back row first
+  for (const a of allies) {   // names pop up when a friend joins; hearts when they cheer
+    if (a.friend && a.nameT > 0) { ctx.globalAlpha = Math.min(1, a.nameT); bigText(a.friend.name, Math.max(camX + 90, a.x + 20), a.y - 222 - (2.8 - a.nameT) * 10, 30, a.friend.color); ctx.globalAlpha = 1; }
+    if (a.cheerT > 0) { ctx.globalAlpha = Math.min(1, a.cheerT * 2); D.heart(a.x + 22, a.y - 215 - (0.9 - a.cheerT) * 30, 1.4, true); ctx.globalAlpha = 1; }
+  }
   const blink = me.invuln > 0 && Math.floor(me.invuln * 12) % 2 === 0;
-  drawGrayson(pl.x, pl.y, { t: runT, moving: pl.moving, air: !pl.onGround, weapon: weaponId, shield: me.shield, kick: pl.kick, flash: pl.flash, muzzle: pl.muzzle, alpha: blink ? 0.5 : 1 });
+  drawGrayson(pl.x, pl.y, { t: runT, moving: pl.moving, air: !pl.onGround, weapon: weaponId, kick: pl.kick, flash: pl.flash, muzzle: pl.muzzle, alpha: blink ? 0.5 : 1, char: charId, hat: hatId, recoil });
   for (const b of bullets) {
-    const ang = Math.atan2(b.vy, b.vx); ctx.save(); ctx.translate(b.x, b.y); ctx.rotate(ang);
+    const ang = Math.atan2(b.vy, b.vx); ctx.save(); ctx.translate(b.x, b.y); ctx.rotate(ang); if (b.ally && b.id !== 'blaster') ctx.scale(0.8, 0.8);
     if (b.id === 'sniper') { D.poly([[-110, -3], [0, -4], [14, 0], [0, 4], [-110, 3]], 'rgba(156,242,255,.45)'); D.poly([[-60, -2], [0, -3], [12, 0], [0, 3], [-60, 2]], '#e8ffff'); }
     else if (b.id === 'rocket') { D.poly([[-40, 0], [-14, -8], [-14, 8]], '#ffb030'); D.poly([[-26, 0], [-12, -4], [-12, 4]], '#fff0a0'); D.box(-14, -7, 26, 14, 8, '#c8c8d0'); D.poly([[12, -7], [24, 0], [12, 7]], '#d03030'); }
     else if (b.id === 'spread') { D.circle(0, 0, 9, '#ff7ad9'); D.circle(-3, -3, 3.5, '#ffe0f6'); D.poly([[-22, 0], [-8, -4], [-8, 4]], 'rgba(255,122,217,.5)'); }
-    else if (b.id === 'goo') { D.blob(0, 0, 13, 11, '#7dff5a', 8); D.circle(-4, -4, 3.5, '#e8ffd0'); D.circle(-14, 5, 3, '#7dff5a'); }
+    else if (b.id === 'goo') { const wb = 1 + Math.sin(clock * 30 + b.x * 0.1) * 0.18; ctx.scale(wb, 2 - wb); D.blob(0, 0, 13, 11, '#7dff5a', 8); D.circle(-4, -4, 3.5, '#e8ffd0'); D.circle(-14, 5, 3, '#7dff5a'); }
     else { D.poly([[-34, 0], [-8, -4], [-8, 4]], b.ally ? 'rgba(255,255,255,.4)' : 'rgba(255,225,74,.5)'); ctx.fillStyle = b.ally ? '#cfe8ff' : '#ffe14a'; ctx.beginPath(); ctx.roundRect(-12, -6, 28, 12, 6); ctx.fill(); ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.roundRect(-6, -3, 16, 5, 3); ctx.fill(); }
     ctx.restore();
   }
@@ -748,6 +1337,9 @@ function drawPlay() {
     ctx.globalAlpha = 1;
   }
   ctx.restore(); ctx.restore();
+  for (const f of flyStars) D.star(f.x - camX, f.y, 13, '#ffd93b', f.rot);
+  if (screenFlash > 0) { ctx.fillStyle = `rgba(255,255,255,${Math.min(0.4, screenFlash)})`; ctx.fillRect(0, 0, W, H); }
+  if (hurtFlash > 0) { const gr = ctx.createRadialGradient(W / 2, H / 2, H * 0.35, W / 2, H / 2, W * 0.62); gr.addColorStop(0, 'rgba(232,49,63,0)'); gr.addColorStop(1, `rgba(232,49,63,${Math.min(0.55, hurtFlash)})`); ctx.fillStyle = gr; ctx.fillRect(0, 0, W, H); }
   drawHUD();
   if (paused) { dim(0.5); ctx.fillStyle = '#fff'; ctx.fillRect(W / 2 - 38, H / 2 - 50, 26, 100); ctx.fillRect(W / 2 + 12, H / 2 - 50, 26, 100); keycap(W / 2 - 26, H / 2 + 80, 52, 46, 'P'); }
 }
@@ -756,9 +1348,12 @@ function drawEnd(won) {
   if (won) {
     ctx.save(); ctx.translate(-camX, 0); for (const p of parts) { if (p.kind === 'star') D.star(p.x, p.y, p.sz, p.col, p.rot + p.life * 3); } ctx.restore();
     const s = 1 + Math.sin(winT * 5) * 0.06; ctx.save(); ctx.translate(W / 2, 160); ctx.scale(s, s); D.star(0, 0, 100, '#ffd93b', Math.sin(winT * 2) * 0.1); D.star(0, 0, 54, '#fff0a0'); ctx.restore();
-    for (let i = 0; i < 3; i++) D.heart(W / 2 - 80 + i * 80, 292, 3, i < me.hearts);
-    for (let i = 0; i < 3; i++) { const x = W / 2 - 80 + i * 80, got = i < rescued; D.circle(x, 350, 22, got ? '#17171d' : '#2a3a55'); if (got) { ctx.fillStyle = '#000'; ctx.fillRect(x - 16, 344, 32, 9); D.star(x + 22, 330, 10, '#ffd93b'); } }
-    L.LEVELS.forEach((lv, i) => { const x = W / 2 - 100 + i * 100; levelIcon(lv.id, x, 428, 0.42); if (i < cleared) D.star(x + 24, 406, 12, '#ffd93b'); });
+    for (let i = 0; i < 3; i++) D.heart(W / 2 - 110 + i * 110, 282, 3, i < me.hearts);
+    for (let i = 0; i < 3; i++) {
+      const x = W / 2 - 110 + i * 110, fr = rescuedFriends[i]; D.circle(x, 334, 22, fr ? '#17171d' : '#2a3a55');
+      if (fr) { ctx.fillStyle = '#000'; ctx.fillRect(x - 16, 328, 32, 9); D.star(x + 22, 314, 10, fr.color); bigText(fr.name, x, 368, 20, fr.color); const [fs, ox] = CARD_FIT[fr.weapon]; ctx.save(); ctx.translate(x - ox * fs * 0.5, 402); ctx.scale(fs * 0.5, fs * 0.5); drawWeapon(fr.weapon); ctx.restore(); }
+    }
+    L.LEVELS.forEach((lv, i) => { const x = W / 2 - 100 + i * 100; levelIcon(lv.id, x, 446, 0.38); if (i < cleared) D.star(x + 24, 426, 11, '#ffd93b'); });
   } else {
     D.circle(W / 2, 200, 90, '#2d3b78'); ctx.strokeStyle = '#ffd93b'; ctx.lineWidth = 16; ctx.beginPath(); ctx.arc(W / 2, 200, 52, -0.4, TAU - 1.2); ctx.stroke(); D.poly([[W / 2 + 30, 128], [W / 2 + 76, 170], [W / 2 + 20, 176]], '#ffd93b');
   }
@@ -768,8 +1363,9 @@ function drawEnd(won) {
 function render() {
   ctx.setTransform(cv.width / W, 0, 0, cv.height / H, 0, 0);
   ctx.clearRect(0, 0, W, H);
-  if (state === 'title') drawTitle(); else if (state === 'weapon') drawWeaponSelect(); else if (state === 'levelsel') drawLevelSelect(); else if (state === 'play') drawPlay(); else drawEnd(state === 'win');
+  if (state === 'title') drawTitle(); else if (state === 'char') drawCharSelect(); else if (state === 'mode') drawModeSelect(); else if (state === 'weapon') drawWeaponSelect(); else if (state === 'levelsel') drawLevelSelect(); else if (state === 'play') drawPlay(); else drawEnd(state === 'win');
 }
+
 
 // ---------- keyboard ----------
 const BLOCK = new Set(['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Space', 'Enter', 'Tab']);
@@ -779,24 +1375,36 @@ addEventListener('keydown', e => {
   audio(); input.down(e.code); if (e.repeat) return;
   const go = e.code === 'Space' || e.code === 'Enter';
   if (e.code === 'KeyM') { muted = !muted; if (muted && 'speechSynthesis' in window) speechSynthesis.cancel(); return; }
-  if (state === 'title' && go) { state = 'weapon'; SFX.pick(); say('Pick your weapon!'); }
+  if (state === 'title' && go) { state = 'char'; SFX.pick(); say('Pick your hero!'); }
+  else if (state === 'char') {
+    if (e.code === 'ArrowLeft' || e.code === 'ArrowRight') { charSel = 1 - charSel; charId = L.CHARACTERS[charSel]; SFX.pick(); say(CN()); }
+    else if (e.code === 'ArrowUp') { hatId = L.cycleHat(stars, hatId, 1, gradOwned); SFX.pick(); }
+    else if (e.code === 'ArrowDown') { hatId = L.cycleHat(stars, hatId, -1, gradOwned); SFX.pick(); }
+    else if (go) { saveNow(); state = 'mode'; SFX.pick(); say('Normal, or numbers?'); }
+  } else if (state === 'mode') {
+    if (e.code === 'ArrowLeft' || e.code === 'ArrowRight') { modeSel = 1 - modeSel; SFX.pick(); say(modeSel ? 'Numbers!' : 'Normal!'); }
+    else if (go) { mathMode = modeSel === 1; state = 'weapon'; SFX.pick(); say('Pick your weapon!'); }
+    else if (e.code === 'ArrowDown' || e.code === 'Escape') { state = 'char'; say('Pick your hero!'); }
+  }
   else if (state === 'weapon') {
     if (e.code === 'ArrowLeft') { sel = (sel + 4) % 5; SFX.pick(); say(WEAPON_NAME[L.WEAPON_ORDER[sel]]); }
     else if (e.code === 'ArrowRight') { sel = (sel + 1) % 5; SFX.pick(); say(WEAPON_NAME[L.WEAPON_ORDER[sel]]); }
     else if (go) { weaponId = L.WEAPON_ORDER[sel]; lvSel = Math.min(2, cleared); state = 'levelsel'; SFX.pick(); say('Pick a place!'); }
+    else if (e.code === 'ArrowDown' || e.code === 'Escape') { state = 'mode'; say('Normal, or numbers?'); }
   } else if (state === 'levelsel') {
     if (e.code === 'ArrowLeft') { lvSel = (lvSel + 2) % 3; SFX.pick(); } else if (e.code === 'ArrowRight') { lvSel = (lvSel + 1) % 3; SFX.pick(); }
     else if (go) startLevel(lvSel); else if (e.code === 'ArrowDown' || e.code === 'Escape') { state = 'weapon'; say('Pick your weapon!'); }
   } else if (state === 'play') { if (e.code === 'KeyP' || e.code === 'Escape') { paused = !paused; pauseWhy = paused ? 'key ' + e.code : ''; } }
   else if (state === 'win' || state === 'lose') {
-    if (go) { if (state === 'win' && levelIdx < L.LEVELS.length - 1) startLevel(levelIdx + 1); else if (state === 'win') { state = 'title'; } else startLevel(levelIdx); }
-    else if (e.code === 'ArrowDown' || e.code === 'Escape') { state = 'weapon'; say('Pick your weapon!'); }
+    if (go) { if (state === 'win' && levelIdx < L.LEVELS.length - 1) startLevel(levelIdx + 1); else if (state === 'win') { state = 'title'; } else startLevel(levelIdx, true); }
+    else if (e.code === 'ArrowDown' || e.code === 'Escape') { checkpoint = null; state = 'weapon'; say('Pick your weapon!'); }
   }
 });
 addEventListener('keyup', e => input.up(e.code));
 // Clicking away only lets go of the keys. It does NOT pause (a laptop key combo was making the window lose focus and pausing mid-game).
 addEventListener('blur', () => input.reset());
 document.addEventListener('visibilitychange', () => { if (document.hidden) { input.reset(); pause('tab hidden'); } });
+
 
 // ---------- loop ----------
 let last = performance.now(), acc = 0;
@@ -806,9 +1414,13 @@ function frame(now) {
   render(); requestAnimationFrame(frame);
 }
 requestAnimationFrame(frame);
-window.swatDebug = () => ({ state, paused, pauseWhy, level: levelIdx + 1, weaponId, hearts: me && me.hearts, shield: me && me.shield, x: pl && Math.round(pl.x), aliens: aliens.length, allies: allies.length, rescued, boss: boss ? boss.hp : null, kills, ease: adapt.ease });
+window.swatGod = () => { if (me) me.invuln = 1e9; };   // for the bot tests only: Grayson cannot be hurt
+window.swatUngod = () => { if (me) me.invuln = 0; };
+window.swatHurt = () => hurtPlayer();
+window.swatNoFriends = () => { allies = []; };   // for the bot tests only
+window.swatBossHp = n => { if (boss) boss.hp = boss.max = n; };   // for the bot tests only   // for the bot tests only: take one heart
+window.swatDebug = () => ({ state, paused, pauseWhy, level: levelIdx + 1, weaponId, hearts: me && me.hearts, x: pl && Math.round(pl.x), aliens: aliens.length, allies: allies.length, rescued, boss: boss ? boss.hp : null, bossMode: boss ? (boss.enter > 0 ? 'enter' : boss.mode || 'float') : null, dizzy: boss ? boss.dizzy || 0 : 0, waves: waves.length, waveList: waves.map(w => [Math.round(w.x), Math.round(w.vx)]), waveHits, gooList: goos.map(g => [Math.round(g.x), Math.round(g.y), Math.round(g.vx)]), kills, ease: adapt.ease, stars, char: charId, hat: hatId, friends: allies.map(a => a.friend && a.friend.name), friendWeapons: allies.map(a => a.friend && a.friend.weapon), checkpoint: checkpoint && checkpoint.x, cleared, hurtFlash, mode: mathMode ? 'math' : 'normal', target: mathTarget, nums: aliens.filter(a => !a.dead).map(a => a.num), mathRight, mathWrong });
 })();
-
 </script>
 </body>
 </html>
