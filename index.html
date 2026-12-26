@@ -2,12 +2,13 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
 <title>Grayson's SWAT</title>
 <style>
   html,body{margin:0;height:100%;background:#0b0d1a;overflow:hidden}
   body{display:flex;align-items:center;justify-content:center}
   canvas{display:block;background:#000;image-rendering:auto}
+  html,body,canvas{touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent}
 </style>
 </head>
 <body>
@@ -1152,6 +1153,7 @@ function update(dt) {
 
 // ---------- screens ----------
 function keycap(x, y, w, h, glyph) {
+  tapZone(x, y, w, h, glyph);   // on a phone the key picture is a button
   ctx.fillStyle = 'rgba(0,0,0,.45)'; ctx.fillRect(x + 3, y + 5, w, h);
   ctx.fillStyle = '#f2ead2'; ctx.fillRect(x, y, w, h); ctx.fillStyle = '#d6ccb0'; ctx.fillRect(x, y + h - 8, w, 8);
   ctx.strokeStyle = '#2a2a3a'; ctx.lineWidth = 3; ctx.strokeRect(x, y, w, h);
@@ -1282,7 +1284,7 @@ function drawHUD() {
   drawMathHud();
   if (hatCheerT > 0) { const s2 = 2.4 + Math.sin(clock * 10) * 0.15; ctx.save(); ctx.translate(W / 2, 230); ctx.scale(s2, s2); D.circle(0, -12, 36, 'rgba(255,255,255,.2)'); drawHat(hatId, 0, 12); ctx.restore(); D.star(W / 2 - 110, 200, 18, '#ffd93b', clock * 3); D.star(W / 2 + 110, 200, 18, '#ffd93b', -clock * 3); }
   if (muted) { ctx.fillStyle = '#fff'; ctx.font = '20px sans-serif'; ctx.textAlign = 'left'; ctx.fillText('x', 20, H - 18); }
-  if (tutorial > 0) { ctx.globalAlpha = Math.min(1, tutorial); keyHints(H - 130); ctx.globalAlpha = 1; }
+  if (tutorial > 0 && !touchMode) { ctx.globalAlpha = Math.min(1, tutorial); keyHints(H - 130); ctx.globalAlpha = 1; }
 }
 function drawGate() {
   const gx = LEVEL_LEN + 220 - camX; if (LV.boss || gx < -200 || gx > W + 200) return;
@@ -1362,8 +1364,9 @@ function drawEnd(won) {
 }
 function render() {
   ctx.setTransform(cv.width / W, 0, 0, cv.height / H, 0, 0);
-  ctx.clearRect(0, 0, W, H);
+  ctx.clearRect(0, 0, W, H); tapZones = [];
   if (state === 'title') drawTitle(); else if (state === 'char') drawCharSelect(); else if (state === 'mode') drawModeSelect(); else if (state === 'weapon') drawWeaponSelect(); else if (state === 'levelsel') drawLevelSelect(); else if (state === 'play') drawPlay(); else drawEnd(state === 'win');
+  drawTouch();
 }
 
 
@@ -1405,6 +1408,81 @@ addEventListener('keyup', e => input.up(e.code));
 addEventListener('blur', () => input.reset());
 document.addEventListener('visibilitychange', () => { if (document.hidden) { input.reset(); pause('tab hidden'); } });
 
+// ---------- TOUCH module: play on a phone or tablet (Colin, Sat 26 Dec 2026: "add a tap so he can play on mobile") ----------
+// Menus: tap a picture to pick it, tap it again (or the long star key) to go. The key pictures on each screen are buttons too.
+// Play: hold the big see-through buttons: left and right (bottom left), jump and shoot (bottom right). Several fingers at once.
+let touchMode = !!(window.matchMedia && window.matchMedia('(pointer: coarse)').matches);   // shows the play buttons; also switched on by the first touch
+let tapZones = [];                   // key pictures drawn this frame: { x, y, w, h, code }
+let touchHeld = new Set();           // play buttons held right now (as key codes)
+const GLYPH_KEY = { L: 'ArrowLeft', R: 'ArrowRight', U: 'ArrowUp', D: 'ArrowDown', S: 'Space', P: 'KeyP' };
+const PLAY_BUTTONS = [
+  { code: 'ArrowLeft', x: 85, y: 455, r: 58, icon: 'L' }, { code: 'ArrowRight', x: 215, y: 455, r: 58, icon: 'R' },
+  { code: 'ArrowUp', x: 745, y: 455, r: 58, icon: 'U' }, { code: 'Space', x: 880, y: 420, r: 72, icon: 'S' },
+];
+function tapZone(x, y, w, h, glyph) { if (GLYPH_KEY[glyph]) tapZones.push({ x, y, w, h, code: GLYPH_KEY[glyph] }); }
+function sendKey(code) { dispatchEvent(new KeyboardEvent('keydown', { code })); dispatchEvent(new KeyboardEvent('keyup', { code })); }
+function toGame(t) { const r = cv.getBoundingClientRect(); return [(t.clientX - r.left) * W / r.width, (t.clientY - r.top) * H / r.height]; }
+const inBox = (x, y, z, pad = 10) => x >= z.x - pad && x <= z.x + z.w + pad && y >= z.y - pad && y <= z.y + z.h + pad;
+// the picture cards on each menu screen (same places the screens draw them)
+function cardAt(x, y) {
+  const hit = (cx, cy, hw, top, bot) => x >= cx - hw && x <= cx + hw && y >= cy + top && y <= cy + bot;
+  if (state === 'char') return [0, 1].find(i => hit(260 + i * 440, 0, 190, 24, 420));
+  if (state === 'mode') return [0, 1].find(i => hit(270 + i * 420, 235, 190, -190, 190));
+  if (state === 'weapon') return [0, 1, 2, 3, 4].find(i => hit(120 + i * 180, 270, 80, -130, 130));
+  if (state === 'levelsel') return [0, 1, 2].find(i => hit(170 + i * 310, 250, 145, -100, 150));
+  return undefined;
+}
+// tapping a card: a different one is picked (by pressing right the right number of times, so voice and sound stay the same), the picked one means go
+function pickCard(i) {
+  const cur = { char: charSel, mode: modeSel, weapon: sel, levelsel: lvSel }[state], n = { char: 2, mode: 2, weapon: 5, levelsel: 3 }[state];
+  if (i === cur) { sendKey('Space'); return; }
+  for (let k = 0; k < (i - cur + n) % n; k++) sendKey('ArrowRight');
+}
+function menuTap(x, y) {
+  if (state === 'play' && paused) { sendKey('KeyP'); return; }   // tap anywhere to carry on
+  const z = tapZones.find(q => inBox(x, y, q)); if (z) { sendKey(z.code); return; }
+  const c = cardAt(x, y); if (c !== undefined) { pickCard(c); return; }
+  if (state === 'title' || state === 'win' || state === 'lose') sendKey('Space');   // tap anywhere to go on
+}
+function playButtonAt(x, y) { return PLAY_BUTTONS.find(b => Math.hypot(x - b.x, y - b.y) <= b.r + 14); }
+function syncHeld(touches) {
+  const now = new Set();
+  if (state === 'play' && !paused) for (const t of touches) { const [x, y] = toGame(t), b = playButtonAt(x, y); if (b) now.add(b.code); }
+  for (const c of touchHeld) if (!now.has(c)) input.up(c);
+  for (const c of now) input.down(c);   // every time, in case the keys were let go (window lost focus)
+  touchHeld = now;
+}
+function onTouch(e) {
+  if (e.cancelable) e.preventDefault();   // no scrolling, zooming or long-press menu
+  touchMode = true; audio();   // sound may only start from a tap
+  if (e.type === 'touchstart' && !(state === 'play' && !paused)) for (const t of e.changedTouches) { const [x, y] = toGame(t); menuTap(x, y); }
+  syncHeld(e.touches);
+  if (e.type === 'touchstart' && state !== 'play' && !fullTried) { fullTried = true; try { const d = document.documentElement; if (d.requestFullscreen) d.requestFullscreen().catch(() => {}); } catch (err) { /* full screen is a bonus */ } }
+}
+let fullTried = false;
+for (const n of ['touchstart', 'touchmove', 'touchend', 'touchcancel']) addEventListener(n, onTouch, { passive: false });
+// drawn by render(): the play buttons, and a "turn the phone sideways" picture when it is held upright
+function drawTouch() {
+  if (!touchMode) return;
+  if (state === 'play' && !paused) for (const b of PLAY_BUTTONS) {
+    const on = touchHeld.has(b.code);
+    ctx.globalAlpha = on ? 0.6 : 0.32; D.circle(b.x, b.y, b.r, on ? '#ffd93b' : '#ffffff'); ctx.globalAlpha = 1;
+    ctx.strokeStyle = 'rgba(255,255,255,.8)'; ctx.lineWidth = 4; ctx.beginPath(); ctx.arc(b.x, b.y, b.r, 0, TAU); ctx.stroke();
+    const c = '#2a2a3a', s = b.r * 0.42;
+    if (b.icon === 'L') D.poly([[b.x + s * 0.7, b.y - s], [b.x - s, b.y], [b.x + s * 0.7, b.y + s]], c);
+    else if (b.icon === 'R') D.poly([[b.x - s * 0.7, b.y - s], [b.x + s, b.y], [b.x - s * 0.7, b.y + s]], c);
+    else if (b.icon === 'U') D.poly([[b.x - s, b.y + s * 0.7], [b.x, b.y - s], [b.x + s, b.y + s * 0.7]], c);
+    else { D.star(b.x, b.y, s * 1.3, '#e8b020'); D.star(b.x, b.y, s * 0.7, '#fff0a0'); }
+  }
+  if (innerHeight > innerWidth) {   // held upright: show a phone turning sideways
+    dim(0.85); const a = (Math.sin(clock * 2) * 0.5 + 0.5) * Math.PI / 2;
+    ctx.save(); ctx.translate(W / 2, H / 2); ctx.rotate(-a);
+    ctx.fillStyle = '#e8dcb0'; ctx.beginPath(); ctx.roundRect(-55, -95, 110, 190, 16); ctx.fill(); ctx.fillStyle = '#2d3b78'; ctx.fillRect(-44, -75, 88, 150);
+    ctx.restore(); D.poly([[W / 2 + 120, H / 2 - 40], [W / 2 + 160, H / 2], [W / 2 + 120, H / 2 + 40]], '#ffd93b');
+  }
+}
+window.swatTouchZones = () => tapZones.map(z => z.code);   // for the tests only
+
 
 // ---------- loop ----------
 let last = performance.now(), acc = 0;
@@ -1419,7 +1497,7 @@ window.swatUngod = () => { if (me) me.invuln = 0; };
 window.swatHurt = () => hurtPlayer();
 window.swatNoFriends = () => { allies = []; };   // for the bot tests only
 window.swatBossHp = n => { if (boss) boss.hp = boss.max = n; };   // for the bot tests only   // for the bot tests only: take one heart
-window.swatDebug = () => ({ state, paused, pauseWhy, level: levelIdx + 1, weaponId, hearts: me && me.hearts, x: pl && Math.round(pl.x), aliens: aliens.length, allies: allies.length, rescued, boss: boss ? boss.hp : null, bossMode: boss ? (boss.enter > 0 ? 'enter' : boss.mode || 'float') : null, dizzy: boss ? boss.dizzy || 0 : 0, waves: waves.length, waveList: waves.map(w => [Math.round(w.x), Math.round(w.vx)]), waveHits, gooList: goos.map(g => [Math.round(g.x), Math.round(g.y), Math.round(g.vx)]), kills, ease: adapt.ease, stars, char: charId, hat: hatId, friends: allies.map(a => a.friend && a.friend.name), friendWeapons: allies.map(a => a.friend && a.friend.weapon), checkpoint: checkpoint && checkpoint.x, cleared, hurtFlash, mode: mathMode ? 'math' : 'normal', target: mathTarget, nums: aliens.filter(a => !a.dead).map(a => a.num), mathRight, mathWrong });
+window.swatDebug = () => ({ state, paused, pauseWhy, level: levelIdx + 1, weaponId, hearts: me && me.hearts, x: pl && Math.round(pl.x), y: pl && Math.round(pl.y), aliens: aliens.length, allies: allies.length, rescued, boss: boss ? boss.hp : null, bossMode: boss ? (boss.enter > 0 ? 'enter' : boss.mode || 'float') : null, dizzy: boss ? boss.dizzy || 0 : 0, waves: waves.length, waveList: waves.map(w => [Math.round(w.x), Math.round(w.vx)]), waveHits, gooList: goos.map(g => [Math.round(g.x), Math.round(g.y), Math.round(g.vx)]), kills, ease: adapt.ease, stars, char: charId, hat: hatId, friends: allies.map(a => a.friend && a.friend.name), friendWeapons: allies.map(a => a.friend && a.friend.weapon), checkpoint: checkpoint && checkpoint.x, cleared, hurtFlash, mode: mathMode ? 'math' : 'normal', target: mathTarget, nums: aliens.filter(a => !a.dead).map(a => a.num), mathRight, mathWrong });
 })();
 </script>
 </body>
